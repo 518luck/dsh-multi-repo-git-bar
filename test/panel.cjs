@@ -60,6 +60,9 @@ test('panel long-polls, backs off, preempts, marks stale and stops on unmount', 
 
   await act(async () => requests[1].answer([first], 1))
   assert.match(container.textContent, /appmain\+3−1/)
+  const firstRow = container.querySelector('[role="listitem"]')
+  assert.equal(firstRow.getAttribute('title'), 'app · main · 未提交 +3 −1')
+  assert.equal(firstRow.getAttribute('aria-label'), 'app，分支 main，未提交：新增 3 行，删除 1 行')
   assert.equal(requests.length, 3)
   assert.equal(last().since, 1)
   assert.equal(last().wait, 30000)
@@ -86,14 +89,19 @@ test('panel long-polls, backs off, preempts, marks stale and stops on unmount', 
   assert.equal(requests[7].force, true)
   await act(async () => requests[7].fail())
   assert.match(container.textContent, /刷新失败.*appmain\+4−1/)
+  assert.equal(container.querySelector('[role="status"]').hasAttribute('data-session-panel-row'), true)
 
   // A focus while a failure retry is pending restarts immediately.
   await act(async () => window.dispatchEvent(new window.Event('focus')))
   assert.equal(requests.length, 9)
   assert.equal(requests[8].force, true)
-  await act(async () => requests[8].answer([second], 2))
+  const secondPartial = { ...second, partial: true }
+  await act(async () => requests[8].answer([secondPartial], 2))
   assert.doesNotMatch(container.textContent, /刷新失败/)
-  assert.match(container.textContent, /appmain\+4−1/)
+  assert.match(container.textContent, /appmain不完整\+4−1/)
+  const partialRow = container.querySelector('[role="listitem"]')
+  assert.match(partialRow.getAttribute('title'), /未提交 \+4 −1 · 不完整/)
+  assert.match(partialRow.getAttribute('aria-label'), /部分文件无法读取，行数可能偏少/)
   assert.equal(last().wait, 60000)
 
   // Hidden pages abort the wait and send nothing; becoming visible forces again.
@@ -115,8 +123,14 @@ test('panel long-polls, backs off, preempts, marks stale and stops on unmount', 
   assert.equal(requests[11].sessionId, 'B')
   assert.equal(requests[11].force, true)
   assert.equal(container.textContent, '')
-  await act(async () => requests[11].answer([{ ...first, name: 'lib', unavailable: true }], 1))
-  assert.equal(container.textContent, 'lib统计失败')
+  await act(async () => requests[11].answer([{
+    ...first, name: 'lib', branch: '—', unavailable: true, additions: null, deletions: null,
+  }], 1))
+  assert.equal(container.textContent, 'lib—统计失败')
+  assert.equal(
+    container.querySelector('[role="listitem"]').getAttribute('aria-label'),
+    'lib，统计失败：无法读取仓库状态',
+  )
   assert.equal(last().since, 1)
   assert.equal(last().wait, 30000)
 

@@ -2,7 +2,7 @@
 
 DeepSeek Harness 右侧「环境」面板的只读 Git 仓库列表。它列出当前工作区中的 Git 仓库、各自的分支和未提交的 `+added −deleted` 行数。保留原有插槽、路由和语言设置，运行时无需安装 npm 依赖。
 
-当前版本 `0.7.0`（事件驱动增量刷新 + 长轮询）；`v0.6.0` 是上一版，`v0.5.0` 保留原版。
+当前版本 `0.7.1`（0.7.0 的事件驱动 + 长轮询，加上窄宽布局与失败态修正）；`v0.7.0` 是上一版，`v0.6.0`、`v0.5.0` 保留。
 
 ## 安装
 
@@ -65,6 +65,12 @@ dsh plugin --profile desktop add https://github.com/518luck/dsh-multi-repo-git-b
 
 2026-12-22 用全新 Host 状态重复 5 次「第一次 `force` 全量扫描」（从调用到 JSON 解析，不含 React 渲染）：3 个仓库中位 **19 ms**，24 个仓库中位 **61 ms**；单仓库反而要 23–41 ms（进程启动 + discovery 的固定成本）。流式逐仓库返回最多只能把**首行**提前几十毫秒，而整轮本来就只有 0.02–0.1 秒；拆成每仓库一个请求还会增加请求和取消复杂度。因此本次不做 P2。若以后出现很多慢仓库、首屏超过约 300 ms，再考虑用 `ReadableStream` 发 NDJSON 逐条更新，而不是拆请求。
 
+## 0.7.1：窄宽与失败态修正
+
+- 窄面板：仓库名优先；名字和 branch 能在一行放下时保持单行，放不下时 branch 整体换到第二行（该行约 38 px），不再把仓库名挤成 `Delta…` / `police_assistant_…`，branch 也不再缩成 `m…`。完整名字和 branch 还在行 `title` / `aria-label` 里。
+- 区块标题改为「Git 仓库 · 未提交」；行 `aria-label` 写明「未提交：新增 N 行，删除 N 行」，悬停 `title` 也带「未提交 +N −N」。
+- 失败态统一：stale 提示使用 `data-session-panel-row` 行样式与 warning 色；「统计失败」「不完整」改为 warning 色并带说明 tooltip（「无法读取仓库状态」/「部分文件无法读取，行数可能偏少」）；不可用行保留 `—` 的 branch pill，不再缺一列。
+
 ## 统计和刷新行为
 
 - 在仓库根目录或子目录打开时展示所在仓库。其他目录只检查直接子目录，跳过隐藏目录、目录符号链接和 node_modules。支持 .git 文件形式的 worktree。
@@ -84,6 +90,7 @@ dsh plugin --profile desktop add https://github.com/518luck/dsh-multi-repo-git-b
 - 一个含 3 个真实仓库的会话里，「环境 → Git 仓库」显示 3 行，分支与行数同两版离线结果一致。
 - 临时仓库中暂存 3 行后再追加 2 行，面板显示 +5（0.5.0 为 +3）；把未跟踪文件设为不可读后显示「不完整」。这两项差异只有在 0.6.0 的 Host 与 Client 都加载后才会出现。删除临时仓库后，下一轮轮询收起该区块。
 - 0.7.0 P0/P1：新建一个临时仓库显示 +0 −0；给 a.txt 追加一行后，面板在 709 ms 内变成 +1 −0（含 400 ms watcher 去抖，原先最多要等 30 秒），没有切换会话或焦点触发。后台记录显示长轮询由 revision 2 唤醒，随后回到 30 秒等待。
+- 0.7.1：在 urumqi 会话（280 px 浮层宽）确认 `Delta_Pub`、`police_assistant_backend`、`police_assistant_web` 完整显示，branch 换行；标题为「Git 仓库 · 未提交」。在 local-note 的临时坏仓库与不可读文件仓库上确认「统计失败」「不完整」warning 色、tooltip 和 `—` pill 正常。
 - 17 项 Host 回归测试与 1 项面板测试全部通过。
 
 ## 开发与测试

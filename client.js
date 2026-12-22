@@ -20,12 +20,26 @@ window.__ModuleLoader__.load({
     const WAIT_MARGIN_MS = 15000
 
     const ZH = {
-      title: '工作区 Git 仓库', panelTitle: 'Git 仓库',
-      failed: '统计失败', partial: '不完整', stale: '刷新失败，显示上次结果',
+      title: '工作区 Git 仓库（未提交行数）',
+      panelTitle: 'Git 仓库 · 未提交',
+      failed: '统计失败', failedHint: '无法读取仓库状态',
+      partial: '不完整', partialHint: '部分文件无法读取，行数可能偏少',
+      stale: '刷新失败，显示上次结果',
+      uncommitted: '未提交',
+      rowSummary: '{name}，分支 {branch}，未提交：新增 {additions} 行，删除 {deletions} 行',
+      rowSummaryPartial: '{summary}；{hint}',
+      rowSummaryFailed: '{name}，统计失败：{hint}',
     }
     const EN = {
-      title: 'Workspace Git repositories', panelTitle: 'Git repositories',
-      failed: 'Unavailable', partial: 'Partial', stale: 'Refresh failed. Showing previous results.',
+      title: 'Workspace Git repositories (uncommitted line changes)',
+      panelTitle: 'Git repositories · uncommitted',
+      failed: 'Unavailable', failedHint: 'Unable to read repository status',
+      partial: 'Partial', partialHint: 'Some files could not be read; totals may be low',
+      stale: 'Refresh failed. Showing previous results.',
+      uncommitted: 'Uncommitted',
+      rowSummary: '{name}, branch {branch}, uncommitted: {additions} added, {deletions} deleted',
+      rowSummaryPartial: '{summary}; {hint}',
+      rowSummaryFailed: '{name}, unavailable: {hint}',
     }
 
     function textOf(t, key) {
@@ -36,6 +50,10 @@ window.__ModuleLoader__.load({
         // Fall back to Chinese if a locale lookup is unavailable.
       }
       return ZH[key] || key
+    }
+
+    function fillTemplate(template, values) {
+      return template.replace(/\{(\w+)\}/g, (match, key) => (key in values ? String(values[key]) : match))
     }
 
     function BranchIcon({ size = 15 }) {
@@ -73,6 +91,32 @@ window.__ModuleLoader__.load({
           repo.partial === other.partial
         )
       })
+    }
+
+    function repoText(repo, t) {
+      if (repo.unavailable) {
+        const hint = textOf(t, 'failedHint')
+        return {
+          titleText: `${repo.name} · ${textOf(t, 'failed')} · ${hint}`,
+          ariaLabel: fillTemplate(textOf(t, 'rowSummaryFailed'), { name: repo.name, hint }),
+        }
+      }
+      let ariaLabel = fillTemplate(textOf(t, 'rowSummary'), {
+        name: repo.name,
+        branch: repo.branch,
+        additions: repo.additions,
+        deletions: repo.deletions,
+      })
+      if (repo.partial) {
+        ariaLabel = fillTemplate(textOf(t, 'rowSummaryPartial'), {
+          summary: ariaLabel,
+          hint: textOf(t, 'partialHint'),
+        })
+      }
+      return {
+        titleText: `${repo.name} · ${repo.branch} · ${textOf(t, 'uncommitted')} +${repo.additions} −${repo.deletions}${repo.partial ? ` · ${textOf(t, 'partial')}` : ''}`,
+        ariaLabel,
+      }
     }
 
     function useGitRepos(sessionId, running) {
@@ -220,15 +264,23 @@ window.__ModuleLoader__.load({
 
     const branchPillStyle = {
       display: 'inline-block',
-      flex: 'none',
-      marginLeft: 6,
+      flex: '0 0 auto',
+      minWidth: 0,
       padding: '0 5px',
       borderRadius: 5,
       lineHeight: '17px',
       fontSize: 11,
       color: 'var(--dsw-alias-label-secondary)',
       background: 'var(--dsw-alias-bg-layer-2)',
-      maxWidth: 120,
+      maxWidth: '100%',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap',
+    }
+
+    const repoNameStyle = {
+      flex: '1 1 auto',
+      minWidth: 0,
       overflow: 'hidden',
       textOverflow: 'ellipsis',
       whiteSpace: 'nowrap',
@@ -241,38 +293,57 @@ window.__ModuleLoader__.load({
       return h(
         React.Fragment,
         null,
-        snapshot.stale && h('div', { role: 'status' }, textOf(t, snapshot.repos.length ? 'stale' : 'failed')),
+        snapshot.stale && h(
+          'div',
+          {
+            role: 'status',
+            'data-session-panel-row': '',
+            title: snapshot.repos.length ? undefined : textOf(t, 'failedHint'),
+            style: { color: 'var(--dsw-alias-state-warn-primary)' },
+          },
+          textOf(t, snapshot.repos.length ? 'stale' : 'failed'),
+        ),
         snapshot.repos.length > 0 && h(
           'div',
           { role: 'list', 'aria-label': textOf(t, 'title') },
           snapshot.repos.map(repo => h(GitRow, {
             key: repo.name,
             ...repo,
+            ...repoText(repo, t),
             warning: repo.unavailable ? textOf(t, 'failed') : repo.partial ? textOf(t, 'partial') : '',
+            hint: repo.unavailable ? textOf(t, 'failedHint') : repo.partial ? textOf(t, 'partialHint') : '',
           })),
         ),
       )
     }
 
-    const GitRow = React.memo(function GitRow({ name, branch, additions, deletions, unavailable, warning }) {
-      const totals = unavailable ? warning : `+${additions} −${deletions}${warning ? ' · ' + warning : ''}`
+    const GitRow = React.memo(function GitRow({
+      name, branch, additions, deletions, unavailable, warning, hint, titleText, ariaLabel,
+    }) {
       return h(
         'div',
         {
           role: 'listitem',
           'data-session-panel-row': '',
-          title: `${name} · ${branch} · ${totals}`,
+          title: titleText,
+          'aria-label': ariaLabel,
           style: { cursor: 'default' },
         },
         h(
           'div',
-          { 'data-row-part': 'body', style: { gap: 6 } },
+          { 'data-row-part': 'body', style: { gap: 6, height: 'auto' } },
           h('span', { 'data-row-part': 'icon', style: { color: 'var(--dsw-alias-label-tertiary)' } }, h(BranchIcon)),
           h(
             'span',
-            { 'data-row-part': 'content', style: { display: 'flex', alignItems: 'center', minWidth: 0 } },
-            h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name),
-            !unavailable && h('span', { style: branchPillStyle }, branch),
+            {
+              'data-row-part': 'content',
+              style: {
+                display: 'flex', alignItems: 'center', flexWrap: 'wrap',
+                columnGap: 4, rowGap: 1, minWidth: 0,
+              },
+            },
+            h('span', { style: repoNameStyle, title: name }, name),
+            h('span', { style: branchPillStyle, title: branch }, branch),
           ),
         ),
         h(
@@ -281,7 +352,10 @@ window.__ModuleLoader__.load({
             'data-row-part': 'trailing',
             style: { fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
           },
-          warning && h('span', { style: { color: 'var(--dsw-alias-label-secondary)', marginRight: 4 } }, warning),
+          warning && h('span', {
+            style: { color: 'var(--dsw-alias-state-warn-primary)', marginRight: 4 },
+            title: hint,
+          }, warning),
           !unavailable && h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } }, `+${additions}`),
           !unavailable && h('span', { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 4 } }, `−${deletions}`),
         ),

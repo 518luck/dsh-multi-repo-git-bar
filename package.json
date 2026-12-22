@@ -1,6 +1,6 @@
 {
   "name": "dsh-multi-repo-git-bar",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "private": true,
   "description": "A compact Git repository section for the current workspace in the Session panel.",
   "type": "module",
