@@ -1,0 +1,3 @@
+- insert:
+    - id: multi-repo-git-bar
+      name: dsh-multi-repo-git-bar
