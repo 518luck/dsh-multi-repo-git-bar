@@ -30,16 +30,24 @@ export function repo(root, name, initial = true) {
 
 export function host(plugin) {
   let route
+  const disposers = []
   plugin.apply({
     sessions: { get: id => id === 'missing' ? undefined : { header: { cwd: id } } },
     workingDirectory: { get: session => session.header.cwd },
     connection: { fetch: { register: handler => { route = handler; return () => {} } } },
-    effect: fn => fn(),
+    effect: fn => {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+    },
   })
-  return async (sessionId, signal) => {
+  async function load(sessionId, { force = false, signal } = {}) {
     const response = await route.fetch(new Request('http://localhost' + route.path, {
-      method: 'POST', body: JSON.stringify({ sessionId }), signal,
+      method: 'POST', body: JSON.stringify(force ? { sessionId, force: true } : { sessionId }), signal,
     }))
     return response.json()
   }
+  load.close = async () => {
+    for (const dispose of disposers.splice(0)) await dispose()
+  }
+  return load
 }

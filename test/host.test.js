@@ -1,14 +1,35 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { ChildProcess } from 'node:child_process'
+import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { git, host, repo, workspace } from './fixture.js'
 import * as plugin from '../index.js'
 
-const load = host(plugin)
 const clean = { name: 'app', branch: 'main', additions: 0, deletions: 0 }
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+function fresh(t) {
+  const load = host(plugin)
+  t.after(() => load.close())
+  return load
+}
+
+async function waitFor(load, sessionId, predicate, timeout = 5000) {
+  const started = Date.now()
+  let last
+  for (;;) {
+    last = await load(sessionId)
+    if (predicate(last)) return last
+    if (Date.now() - started > timeout) {
+      throw new Error('timed out waiting for snapshot: ' + JSON.stringify(last))
+    }
+    await pause(25)
+  }
+}
 
 test('discovers only immediate siblings and prefers a containing checkout', async t => {
+  const load = fresh(t)
   const root = workspace(t)
   const lib = repo(root, 'lib')
   const app = repo(root, 'app')
@@ -23,6 +44,7 @@ test('discovers only immediate siblings and prefers a containing checkout', asyn
 })
 
 test('first commit counts both staged and subsequent edits, including a staged file deleted locally', async t => {
+  const load = fresh(t)
   const app = repo(workspace(t), 'app', false)
   writeFileSync(join(app, 'a'), '1\n')
   writeFileSync(join(app, 'b'), 'x\ny\n')
@@ -33,16 +55,20 @@ test('first commit counts both staged and subsequent edits, including a staged f
 })
 
 test('counts the net HEAD diff when the working tree reverses staged changes', async t => {
+  const load = fresh(t)
   const app = repo(workspace(t), 'app')
   writeFileSync(join(app, 'a'), '3\n')
   git(app, 'add', 'a')
   writeFileSync(join(app, 'a'), 'one\ntwo\n')
   assert.deepEqual((await load(app)).repos, [clean])
   writeFileSync(join(app, 'a'), '1\n2\n3\n')
-  assert.deepEqual((await load(app)).repos, [{ ...clean, additions: 3, deletions: 2 }])
+  const { repos } = await waitFor(load, app,
+    result => result.repos[0].additions === 3 && result.repos[0].deletions === 2)
+  assert.deepEqual(repos, [{ ...clean, additions: 3, deletions: 2 }])
 })
 
 test('untracked files handle unusual paths, binary, ignored files, symlinks and final lines', async t => {
+  const load = fresh(t)
   const root = workspace(t)
   const app = repo(root, 'app')
   writeFileSync(join(app, 'a\tb\nc'), '中文\r\nend')
@@ -55,10 +81,11 @@ test('untracked files handle unusual paths, binary, ignored files, symlinks and 
   writeFileSync(join(app, 'ignored'), 'x\ny\n')
   assert.deepEqual((await load(app)).repos, [{ ...clean, additions: 40003 }])
   writeFileSync(join(app, 'a\tb\nc'), 'x\ny\nz')
-  assert.equal((await load(app)).repos[0].additions, 40004)
+  await waitFor(load, app, result => result.repos[0].additions === 40004)
 })
 
 test('linked worktree and detached HEAD use the Git abbreviation', async t => {
+  const load = fresh(t)
   const root = workspace(t)
   const app = repo(root, 'app')
   git(app, 'worktree', 'add', '-q', '--detach', join(root, 'other'))
@@ -67,6 +94,7 @@ test('linked worktree and detached HEAD use the Git abbreviation', async t => {
 })
 
 test('rename with tabs/newlines is not misread as another untracked file', async t => {
+  const load = fresh(t)
   const app = repo(workspace(t), 'app')
   git(app, 'mv', 'a', '? moved\t\n')
   writeFileSync(join(app, 'x'), 'a')
@@ -74,6 +102,7 @@ test('rename with tabs/newlines is not misread as another untracked file', async
 })
 
 test('one invalid checkout does not turn into a clean repository or suppress its neighbor', async t => {
+  const load = fresh(t)
   const root = workspace(t)
   repo(root, 'app')
   mkdirSync(join(root, 'bad'))
@@ -85,6 +114,7 @@ test('one invalid checkout does not turn into a clean repository or suppress its
 })
 
 test('read-only scans do not refresh the index and subsequent scans see edits', async t => {
+  const load = fresh(t)
   const app = repo(workspace(t), 'app')
   const index = join(app, '.git/index')
   const bytes = readFileSync(index)
@@ -95,14 +125,16 @@ test('read-only scans do not refresh the index and subsequent scans see edits', 
   assert.equal(statSync(index).mtimeMs, mtime)
   assert.deepEqual(readFileSync(index), bytes)
   writeFileSync(join(app, 'a'), 'one\n')
-  assert.deepEqual((await load(app)).repos, [{ ...clean, deletions: 1 }])
+  await waitFor(load, app, result => result.repos[0].deletions === 1)
 })
 
 test('missing session and workspace without a repository are empty', async t => {
+  const load = fresh(t)
   for (const id of ['missing', workspace(t)]) assert.deepEqual(await load(id), { ok: true, repos: [] })
 })
 
 test('Git output over 4 MiB keeps both untracked and tracked counts', async t => {
+  const load = fresh(t)
   const app = repo(workspace(t), 'app')
   const deep = join(app, ...Array(4).fill('x'.repeat(180)))
   mkdirSync(deep, { recursive: true })
@@ -111,5 +143,73 @@ test('Git output over 4 MiB keeps both untracked and tracked counts', async t =>
   git(app, 'add', '.')
   git(app, 'commit', '-qm', 'many long paths')
   for (let i = 0; i < 6000; i++) writeFileSync(join(deep, 'f' + i), 'x\ny\n')
-  assert.deepEqual((await load(app)).repos, [{ ...clean, additions: 12000, deletions: 6000 }])
+  const { repos } = await waitFor(load, app,
+    result => result.repos[0].additions === 12000 && result.repos[0].deletions === 6000, 15000)
+  assert.deepEqual(repos, [{ ...clean, additions: 12000, deletions: 6000 }])
+})
+
+test('caches a poll and rescans only the repository named by a watcher event', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  const app = repo(root, 'app')
+  repo(root, 'lib')
+  const original = ChildProcess.prototype.spawn
+  let spawns = 0
+  ChildProcess.prototype.spawn = function (...args) {
+    spawns++
+    return original.apply(this, args)
+  }
+  t.after(() => { ChildProcess.prototype.spawn = original })
+
+  await load(root)
+  spawns = 0
+  await load(root)
+  assert.equal(spawns, 0, 'a cached poll must not start Git')
+  writeFileSync(join(app, 'a'), 'one\ntwo\nthree\n')
+  await waitFor(load, root, result => result.repos.find(repo => repo.name === 'app')?.additions === 1)
+  assert.equal(spawns, 2, 'only the dirty repository runs status and diff')
+})
+
+test('a forced request bypasses the cache and sees an edit immediately', async t => {
+  const load = fresh(t)
+  const app = repo(workspace(t), 'app')
+  await load(app)
+  writeFileSync(join(app, 'a'), 'one\ntwo\nthree\n')
+  const { repos } = await load(app, { force: true })
+  assert.deepEqual(repos, [{ ...clean, additions: 1 }])
+})
+
+test('coalesces simultaneous forced requests into one scan', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  repo(root, 'app')
+  repo(root, 'lib')
+  await load(root)
+  const original = ChildProcess.prototype.spawn
+  let spawns = 0
+  ChildProcess.prototype.spawn = function (...args) {
+    spawns++
+    return original.apply(this, args)
+  }
+  t.after(() => { ChildProcess.prototype.spawn = original })
+  spawns = 0
+  const results = await Promise.all([load(root, { force: true }), load(root, { force: true }), load(root, { force: true })])
+  assert.deepEqual(results[0], results[1])
+  assert.deepEqual(results[0], results[2])
+  assert.equal(spawns, 3, 'one discovery and two status calls for the shared scan')
+})
+
+test('watches for repository additions and removals', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  const app = repo(root, 'app')
+  repo(root, 'lib')
+  await load(root)
+  await pause(50)
+  repo(root, 'later')
+  const added = await waitFor(load, root, result => result.repos.length === 3)
+  assert.deepEqual(added.repos.map(repo => repo.name), ['app', 'later', 'lib'])
+  rmSync(app, { recursive: true, force: true })
+  const removed = await waitFor(load, root, result => result.repos.length === 2 && result.repos[0].name === 'later')
+  assert.deepEqual(removed.repos.map(repo => repo.name), ['later', 'lib'])
 })

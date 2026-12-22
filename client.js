@@ -82,8 +82,9 @@ window.__ModuleLoader__.load({
         let stopped = false
         let controller, timeout
         let queued = false
+        let queuedForce = false
 
-        async function load() {
+        async function load(force = false) {
           if (stopped || controller || document.visibilityState === 'hidden') return
           controller = new AbortController()
           timeout = setTimeout(() => controller.abort(), FALLBACK_REFRESH_MS)
@@ -91,7 +92,7 @@ window.__ModuleLoader__.load({
             const response = await fetch(ROUTE, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ sessionId }),
+              body: JSON.stringify(force ? { sessionId, force: true } : { sessionId }),
               cache: 'no-store',
               signal: controller.signal,
             })
@@ -115,29 +116,41 @@ window.__ModuleLoader__.load({
             clearTimeout(timeout)
             controller = null
             if (queued && !stopped) {
+              const nextForce = queuedForce
               queued = false
-              void load()
+              queuedForce = false
+              void load(nextForce)
+            } else {
+              queuedForce = false
             }
           }
         }
 
         // If a turn finishes during a scan, read again after that scan settles.
         refresh.current = () => {
-          if (controller) queued = true
-          else void load()
+          if (controller) {
+            queued = true
+            queuedForce = true
+          } else {
+            void load(true)
+          }
         }
-        void load()
-        const interval = setInterval(load, FALLBACK_REFRESH_MS)
-        window.addEventListener('focus', load)
-        document.addEventListener('visibilitychange', load)
+        void load(true)
+        const interval = setInterval(() => { void load() }, FALLBACK_REFRESH_MS)
+        const onFocus = () => { void load(true) }
+        const onVisibility = () => {
+          if (document.visibilityState === 'visible') void load(true)
+        }
+        window.addEventListener('focus', onFocus)
+        document.addEventListener('visibilitychange', onVisibility)
         return () => {
           stopped = true
           refresh.current = null
           clearTimeout(timeout)
           controller?.abort()
           clearInterval(interval)
-          window.removeEventListener('focus', load)
-          document.removeEventListener('visibilitychange', load)
+          window.removeEventListener('focus', onFocus)
+          document.removeEventListener('visibilitychange', onVisibility)
         }
       }, [sessionId])
 

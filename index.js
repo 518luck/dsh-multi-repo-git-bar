@@ -1,6 +1,6 @@
 /** Read-only Git snapshots for the current DSH Session. */
 import { spawn } from 'node:child_process'
-import { createReadStream } from 'node:fs'
+import { createReadStream, watch as watchFs } from 'node:fs'
 import { access, lstat, readFile, readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
@@ -12,6 +12,9 @@ const GIT_TIMEOUT_MS = 5000
 const MAX_REPOS = 8
 const FILE_WORKERS = 8
 const CACHE_LIMIT = 16384
+const WATCH_DEBOUNCE_MS = 400
+const WATCH_IDLE_MS = 90_000
+const AUDIT_INTERVAL_MS = 120_000
 
 async function mapLimit(items, limit, fn) {
   const results = new Array(items.length)
@@ -153,7 +156,7 @@ async function discoverRepos(cwd) {
       root = null
     }
   }
-  if (root) return [{ dir: root, name: basename(root) || root }]
+  if (root) return { kind: 'repo', root, repos: [{ dir: root, name: basename(root) || root }] }
 
   const entries = await readdir(cwd, { withFileTypes: true })
   const candidates = entries.filter(entry =>
@@ -166,7 +169,7 @@ async function discoverRepos(cwd) {
       return null
     }
   })
-  return found.filter(Boolean).sort((a, b) => a.name.localeCompare(b.name))
+  return { kind: 'children', root: cwd, repos: found.filter(Boolean).sort((a, b) => a.name.localeCompare(b.name)) }
 }
 
 function jsonResponse(status, payload) {
@@ -194,7 +197,7 @@ async function snapshot(ctx, request, scan) {
   cwd ||= session.header?.cwd
   if (!cwd) return jsonResponse(200, { ok: true, repos: [] })
   try {
-    return jsonResponse(200, { ok: true, repos: await scan(cwd) })
+    return jsonResponse(200, { ok: true, repos: await scan(cwd, body?.force === true) })
   } catch {
     return jsonResponse(503, { ok: false, error: 'workspace unavailable' })
   }
@@ -202,29 +205,226 @@ async function snapshot(ctx, request, scan) {
 
 export function apply(ctx) {
   ctx.effect(() => {
-    const pending = new Map()
+    const states = new Map()
     const countFile = lineCounter()
-    async function readWorkspace(cwd) {
-      return mapLimit(await discoverRepos(cwd), MAX_REPOS, async candidate => {
+
+    function unavailable(candidate) {
+      return { name: candidate.name, branch: '—', additions: null, deletions: null, unavailable: true }
+    }
+
+    async function scanRepos(discovery) {
+      return mapLimit(discovery.repos, MAX_REPOS, async candidate => {
         try {
           return await repoStatus(candidate, countFile)
         } catch {
-          return { name: candidate.name, branch: '—', additions: null, deletions: null, unavailable: true }
+          return unavailable(candidate)
         }
       })
     }
-    function scan(cwd) {
-      if (!pending.has(cwd)) {
-        pending.set(cwd, readWorkspace(cwd).finally(() => pending.delete(cwd)))
+
+    function closeWatcher(state) {
+      if (state.debounceTimer) {
+        clearTimeout(state.debounceTimer)
+        state.debounceTimer = null
       }
-      return pending.get(cwd)
+      const watcher = state.watcher
+      state.watcher = null
+      state.watchRoot = null
+      if (watcher) {
+        try { watcher.close() } catch {}
+      }
     }
+
+    function scheduleSync(state) {
+      if (state.stopped || state.debounceTimer) return
+      state.debounceTimer = setTimeout(() => {
+        state.debounceTimer = null
+        if (!state.stopped) void requestSync(state).catch(() => {})
+      }, WATCH_DEBOUNCE_MS)
+      state.debounceTimer.unref?.()
+    }
+
+    function onWatchEvent(state, filename) {
+      if (state.stopped) return
+      const parts = String(filename ?? '').replaceAll('\\', '/').split('/').filter(Boolean)
+      let changed = false
+      if (parts.length === 0) {
+        state.needsDiscovery = true
+        changed = true
+      } else if (!parts.includes('node_modules')) {
+        const gitAt = parts.indexOf('.git')
+        // Git object and reflog churn is irrelevant; index/HEAD and the working
+        // tree are covered by the same watcher or the periodic audit.
+        const noisyGit = gitAt !== -1 && (parts[gitAt + 1] === 'objects' || parts[gitAt + 1] === 'logs')
+        if (!noisyGit) {
+          if (state.discovery?.kind === 'repo') {
+            const repo = state.discovery.repos[0]
+            if (repo) state.dirty.add(repo.name)
+            changed = true
+          } else {
+            const name = parts[0]
+            if (state.meta.has(name)) {
+              state.dirty.add(name)
+              // A top-level repo entry changed: it may have been added or removed.
+              if (parts.length === 1) state.needsDiscovery = true
+              changed = true
+            } else {
+              state.needsDiscovery = true
+              changed = true
+            }
+          }
+        }
+      }
+      if (changed) scheduleSync(state)
+    }
+
+    function ensureWatcher(state) {
+      if (state.stopped) return
+      const discovery = state.discovery
+      if (!discovery || discovery.repos.length === 0) {
+        closeWatcher(state)
+        return
+      }
+      if (state.watcher && state.watchRoot === discovery.root) return
+      closeWatcher(state)
+      try {
+        const watcher = watchFs(discovery.root, { recursive: true }, (_event, filename) => {
+          onWatchEvent(state, filename)
+        })
+        watcher.on('error', () => {
+          if (state.watcher !== watcher) return
+          state.watcher = null
+          state.watchRoot = null
+          try { watcher.close() } catch {}
+          // Without a watcher the next request forces a full scan again.
+        })
+        watcher.unref?.()
+        state.watcher = watcher
+        state.watchRoot = discovery.root
+      } catch {
+        state.watcher = null
+        state.watchRoot = null
+      }
+    }
+
+    function stopState(state) {
+      if (state.stopped) return
+      state.stopped = true
+      closeWatcher(state)
+      if (state.idleTimer) {
+        clearTimeout(state.idleTimer)
+        state.idleTimer = null
+      }
+      if (states.get(state.cwd) === state) states.delete(state.cwd)
+    }
+
+    function touch(state) {
+      state.lastAccess = Date.now()
+      if (state.idleTimer) clearTimeout(state.idleTimer)
+      state.idleTimer = setTimeout(() => {
+        state.idleTimer = null
+        stopState(state)
+      }, WATCH_IDLE_MS)
+      state.idleTimer.unref?.()
+    }
+
+    async function syncLoop(state) {
+      while (!state.stopped) {
+        if (state.repos === null || state.force || state.needsDiscovery) {
+          // Consume the request before awaiting so events arriving during the
+          // scan schedule another pass instead of being forgotten.
+          state.force = false
+          state.needsDiscovery = false
+          state.dirty.clear()
+          state.inflightFull = true
+          let discovery
+          let repos
+          try {
+            discovery = await discoverRepos(state.cwd)
+            repos = await scanRepos(discovery)
+          } catch (error) {
+            state.inflightFull = false
+            state.needsDiscovery = true
+            state.force = true
+            throw error
+          }
+          state.discovery = discovery
+          state.meta = new Map(discovery.repos.map(candidate => [candidate.name, candidate]))
+          state.repos = repos
+          state.lastFullAt = Date.now()
+          state.inflightFull = false
+          ensureWatcher(state)
+          continue
+        }
+        if (state.dirty.size === 0 || state.repos === null) break
+        const names = [...state.dirty]
+        state.dirty.clear()
+        await mapLimit(names, MAX_REPOS, async name => {
+          const candidate = state.meta.get(name)
+          const index = state.repos.findIndex(repo => repo.name === name)
+          if (!candidate || index === -1) {
+            state.needsDiscovery = true
+            return
+          }
+          try {
+            state.repos[index] = await repoStatus(candidate, countFile)
+          } catch {
+            state.repos[index] = unavailable(candidate)
+          }
+        })
+      }
+      return state.repos
+    }
+
+    function requestSync(state) {
+      if (!state.syncPromise) {
+        state.syncPromise = syncLoop(state).finally(() => { state.syncPromise = null })
+      }
+      return state.syncPromise
+    }
+
+    function scan(cwd, force = false) {
+      let state = states.get(cwd)
+      if (!state) {
+        state = {
+          cwd,
+          repos: null,
+          discovery: null,
+          meta: new Map(),
+          dirty: new Set(),
+          needsDiscovery: false,
+          force: false,
+          lastFullAt: 0,
+          syncPromise: null,
+          watcher: null,
+          watchRoot: null,
+          debounceTimer: null,
+          idleTimer: null,
+          lastAccess: 0,
+          stopped: false,
+          inflightFull: false,
+        }
+        states.set(cwd, state)
+      }
+      touch(state)
+      // Concurrent requests share the scan that is already running. While a
+      // full scan is in flight a forced request is already covered by it.
+      const covered = state.syncPromise !== null && state.inflightFull
+      if (!covered && (force || state.repos === null || !state.watcher || Date.now() - state.lastFullAt >= AUDIT_INTERVAL_MS)) {
+        state.force = true
+      }
+      return requestSync(state)
+    }
+
     const dispose = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
       requestBody: 'buffered',
       fetch: request => snapshot(ctx, request, scan),
     })
-    return () => { void dispose() }
+    return () => {
+      for (const state of [...states.values()]) stopState(state)
+      void dispose()
+    }
   }, 'multi-repo-git-bar: snapshot route')
 }
