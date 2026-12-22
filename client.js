@@ -13,8 +13,11 @@ window.__ModuleLoader__.load({
 
     const ROUTE = '/api/multi-repo-git-bar'
     const NS = 'multi-repo-git-bar'
-    // Agent turns arrive through Session status; this only catches edits made outside DSH.
-    const FALLBACK_REFRESH_MS = 30000
+    // Long-poll timeouts; quiet rounds back off to five minutes. The server
+    // resolves a wait immediately when a watcher event changes its revision.
+    const POLL_WAITS = [30000, 60000, 120000, 300000]
+    const FORCE_TIMEOUT_MS = 30000
+    const WAIT_MARGIN_MS = 15000
 
     const ZH = {
       title: '工作区 Git 仓库', panelTitle: 'Git 仓库',
@@ -80,75 +83,127 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!sessionId) return
         let stopped = false
-        let controller, timeout
-        let queued = false
-        let queuedForce = false
+        let looping = false
+        let controller = null
+        let requestTimer = null
+        let cancelPause = null
+        let revision
+        let quiet = 0
+        let failures = 0
+        let forceNext = true
 
-        async function load(force = false) {
-          if (stopped || controller || document.visibilityState === 'hidden') return
-          controller = new AbortController()
-          timeout = setTimeout(() => controller.abort(), FALLBACK_REFRESH_MS)
+        function pause(ms) {
+          return new Promise(resolve => {
+            const timer = setTimeout(() => { cancelPause = null; resolve() }, ms)
+            cancelPause = () => { clearTimeout(timer); cancelPause = null; resolve() }
+          })
+        }
+
+        function applyPayload(payload) {
+          setSnapshot(current =>
+            current?.sessionId === sessionId && !current.stale && sameRepos(current.repos, payload.repos)
+              ? current
+              : { sessionId, repos: payload.repos },
+          )
+        }
+
+        // A turn ending, window focus or becoming visible preempts the current
+        // long poll and starts with a forced full snapshot.
+        function triggerForce() {
+          if (stopped) return
+          forceNext = true
+          failures = 0
+          controller?.abort()
+          cancelPause?.()
+          if (!looping && document.visibilityState !== 'hidden') void loop()
+        }
+
+        async function loop() {
+          if (looping || stopped || document.visibilityState === 'hidden') return
+          looping = true
           try {
-            const response = await fetch(ROUTE, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(force ? { sessionId, force: true } : { sessionId }),
-              cache: 'no-store',
-              signal: controller.signal,
-            })
-            if (!response.ok) throw new Error('Git unavailable')
-            const payload = await response.json()
-            if (!payload?.ok || !Array.isArray(payload.repos)) throw new Error('Invalid Git response')
-            if (!stopped) {
-              setSnapshot(current =>
-                current?.sessionId === sessionId && !current.stale && sameRepos(current.repos, payload.repos)
-                  ? current
-                  : { sessionId, repos: payload.repos },
-              )
-            }
-          } catch {
-            if (!stopped) {
-              setSnapshot(current => ({
-                sessionId, stale: true, repos: current?.sessionId === sessionId ? current.repos : [],
-              }))
+            while (!stopped) {
+              if (document.visibilityState === 'hidden') break
+              const force = forceNext || revision === undefined
+              forceNext = false
+              const wait = POLL_WAITS[Math.min(quiet, POLL_WAITS.length - 1)]
+              const abort = new AbortController()
+              controller = abort
+              requestTimer = setTimeout(() => abort.abort(), force ? FORCE_TIMEOUT_MS : wait + WAIT_MARGIN_MS)
+              let payload
+              try {
+                const response = await fetch(ROUTE, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify(force
+                    ? { sessionId, force: true }
+                    : { sessionId, since: revision, wait }),
+                  cache: 'no-store',
+                  signal: abort.signal,
+                })
+                if (!response.ok) throw new Error('Git unavailable')
+                payload = await response.json()
+                if (!payload?.ok || !Array.isArray(payload.repos)) throw new Error('Invalid Git response')
+              } catch {
+                clearTimeout(requestTimer)
+                controller = null
+                if (stopped || document.visibilityState === 'hidden') break
+                if (forceNext) continue
+                failures = Math.min(failures + 1, POLL_WAITS.length)
+                setSnapshot(current => ({
+                  sessionId,
+                  stale: true,
+                  repos: current?.sessionId === sessionId ? current.repos : [],
+                }))
+                await pause(POLL_WAITS[failures - 1])
+                continue
+              }
+              clearTimeout(requestTimer)
+              controller = null
+              failures = 0
+              if (stopped) break
+              if (!Number.isFinite(payload.revision)) {
+                // Mixed reload: an older Host ignores wait/since and always
+                // answers at once. Keep showing its snapshot, then retry on a
+                // backoff instead of spinning or declaring the scan failed.
+                applyPayload(payload)
+                quiet = Math.min(quiet + 1, POLL_WAITS.length - 1)
+                await pause(POLL_WAITS[quiet - 1])
+                continue
+              }
+              if (payload.revision === revision) quiet = Math.min(quiet + 1, POLL_WAITS.length - 1)
+              else {
+                revision = payload.revision
+                quiet = 0
+              }
+              applyPayload(payload)
             }
           } finally {
-            clearTimeout(timeout)
-            controller = null
-            if (queued && !stopped) {
-              const nextForce = queuedForce
-              queued = false
-              queuedForce = false
-              void load(nextForce)
-            } else {
-              queuedForce = false
-            }
+            looping = false
+            if (!stopped && forceNext && document.visibilityState !== 'hidden') void loop()
           }
         }
 
-        // If a turn finishes during a scan, read again after that scan settles.
-        refresh.current = () => {
-          if (controller) {
-            queued = true
-            queuedForce = true
-          } else {
-            void load(true)
-          }
-        }
-        void load(true)
-        const interval = setInterval(() => { void load() }, FALLBACK_REFRESH_MS)
-        const onFocus = () => { void load(true) }
+        refresh.current = triggerForce
+        const onFocus = () => { triggerForce() }
         const onVisibility = () => {
-          if (document.visibilityState === 'visible') void load(true)
+          if (document.visibilityState === 'visible') {
+            triggerForce()
+          } else {
+            forceNext = true
+            controller?.abort()
+            cancelPause?.()
+          }
         }
         window.addEventListener('focus', onFocus)
         document.addEventListener('visibilitychange', onVisibility)
+        void loop()
         return () => {
           stopped = true
           refresh.current = null
-          clearTimeout(timeout)
+          clearTimeout(requestTimer)
           controller?.abort()
-          clearInterval(interval)
+          cancelPause?.()
           window.removeEventListener('focus', onFocus)
           document.removeEventListener('visibilitychange', onVisibility)
         }

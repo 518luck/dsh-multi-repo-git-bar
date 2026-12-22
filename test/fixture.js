@@ -40,9 +40,13 @@ export function host(plugin) {
       if (typeof dispose === 'function') disposers.push(dispose)
     },
   })
-  async function load(sessionId, { force = false, signal } = {}) {
+  async function load(sessionId, { force = false, wait, since, signal } = {}) {
+    const body = { sessionId }
+    if (force) body.force = true
+    if (wait !== undefined) body.wait = wait
+    if (since !== undefined) body.since = since
     const response = await route.fetch(new Request('http://localhost' + route.path, {
-      method: 'POST', body: JSON.stringify(force ? { sessionId, force: true } : { sessionId }), signal,
+      method: 'POST', body: JSON.stringify(body), signal,
     }))
     return response.json()
   }

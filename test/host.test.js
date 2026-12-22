@@ -130,7 +130,7 @@ test('read-only scans do not refresh the index and subsequent scans see edits', 
 
 test('missing session and workspace without a repository are empty', async t => {
   const load = fresh(t)
-  for (const id of ['missing', workspace(t)]) assert.deepEqual(await load(id), { ok: true, repos: [] })
+  for (const id of ['missing', workspace(t)]) assert.deepEqual((await load(id)).repos, [])
 })
 
 test('Git output over 4 MiB keeps both untracked and tracked counts', async t => {
@@ -197,6 +197,48 @@ test('coalesces simultaneous forced requests into one scan', async t => {
   assert.deepEqual(results[0], results[1])
   assert.deepEqual(results[0], results[2])
   assert.equal(spawns, 3, 'one discovery and two status calls for the shared scan')
+})
+
+test('long poll wakes on a watcher change before its timeout', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  const app = repo(root, 'app')
+  const first = await load(root)
+  assert.equal(first.repos[0].additions, 0)
+  const pending = load(root, { since: first.revision, wait: 10000 })
+  await pause(50)
+  writeFileSync(join(app, 'a'), 'one\ntwo\nthree\n')
+  const result = await pending
+  assert.equal(result.revision > first.revision, true)
+  assert.equal(result.repos[0].additions, 1)
+})
+
+test('long poll times out unchanged, then wakes for a later change', async t => {
+  const load = fresh(t)
+  const app = repo(workspace(t), 'app')
+  const first = await load(app)
+  const started = Date.now()
+  const unchanged = await load(app, { since: first.revision, wait: 120 })
+  assert.equal(unchanged.revision, first.revision)
+  assert(Date.now() - started >= 80)
+  writeFileSync(join(app, 'a'), 'one\ntwo\nthree\n')
+  const changed = await load(app, { since: first.revision, wait: 5000 })
+  assert.equal(changed.repos[0].additions, 1)
+  assert.equal(changed.revision > first.revision, true)
+})
+
+test('aborting a long poll releases it promptly', async t => {
+  const load = fresh(t)
+  const app = repo(workspace(t), 'app')
+  const first = await load(app)
+  const controller = new AbortController()
+  const pending = load(app, { since: first.revision, wait: 10000, signal: controller.signal })
+  await pause(50)
+  const started = Date.now()
+  controller.abort()
+  const result = await pending
+  assert.equal(result.revision, first.revision)
+  assert(Date.now() - started < 1500)
 })
 
 test('watches for repository additions and removals', async t => {

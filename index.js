@@ -176,6 +176,28 @@ function jsonResponse(status, payload) {
   return Response.json(payload, { status, headers: { 'cache-control': 'no-store' } })
 }
 
+/** Resolve as soon as the cwd revision moves or the long-poll wait ends. */
+function waitForChange(state, since, waitMs, signal) {
+  if (state.stopped || state.revision !== since || waitMs <= 0) return Promise.resolve()
+  return new Promise(resolve => {
+    let settled = false
+    let timer
+    const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      state.waiters.delete(done)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    state.waiters.add(done)
+    // The timer belongs to an in-flight request; keep the process alive for it.
+    timer = setTimeout(done, waitMs)
+    signal?.addEventListener('abort', done, { once: true })
+    if (state.stopped || state.revision !== since || signal?.aborted) done()
+  })
+}
+
 async function snapshot(ctx, request, scan) {
   if (request.method !== 'POST') return jsonResponse(405, { ok: false, error: 'POST only' })
   let body
@@ -186,7 +208,7 @@ async function snapshot(ctx, request, scan) {
   }
   const id = body?.sessionId
   const session = typeof id === 'string' && id && ctx.sessions.get(id)
-  if (!session) return jsonResponse(200, { ok: true, repos: [] })
+  if (!session) return jsonResponse(200, { ok: true, repos: [], revision: 0 })
 
   let cwd
   try {
@@ -195,9 +217,17 @@ async function snapshot(ctx, request, scan) {
     // A Session may only have its original working directory.
   }
   cwd ||= session.header?.cwd
-  if (!cwd) return jsonResponse(200, { ok: true, repos: [] })
+  if (!cwd) return jsonResponse(200, { ok: true, repos: [], revision: 0 })
+  const force = body?.force === true
+  const waitMs = Number.isFinite(body?.wait) ? Math.min(Math.max(0, Math.floor(body.wait)), 300_000) : 0
+  const since = Number.isFinite(body?.since) ? body.since : undefined
   try {
-    return jsonResponse(200, { ok: true, repos: await scan(cwd, body?.force === true) })
+    const state = await scan(cwd, force)
+    if (waitMs > 0 && !request.signal.aborted) {
+      const seen = since === undefined ? state.revision : since
+      if (seen === state.revision) await waitForChange(state, seen, waitMs, request.signal)
+    }
+    return jsonResponse(200, { ok: true, repos: state.repos ?? [], revision: state.revision })
   } catch {
     return jsonResponse(503, { ok: false, error: 'workspace unavailable' })
   }
@@ -311,6 +341,8 @@ export function apply(ctx) {
       if (state.stopped) return
       state.stopped = true
       closeWatcher(state)
+      for (const wake of [...state.waiters]) wake()
+      state.waiters.clear()
       if (state.idleTimer) {
         clearTimeout(state.idleTimer)
         state.idleTimer = null
@@ -323,9 +355,21 @@ export function apply(ctx) {
       if (state.idleTimer) clearTimeout(state.idleTimer)
       state.idleTimer = setTimeout(() => {
         state.idleTimer = null
+        if (state.waiters.size > 0) {
+          touch(state)
+          return
+        }
         stopState(state)
       }, WATCH_IDLE_MS)
       state.idleTimer.unref?.()
+    }
+
+    function publish(state) {
+      const signature = JSON.stringify(state.repos)
+      if (signature === state.signature) return
+      state.signature = signature
+      state.revision += 1
+      for (const wake of [...state.waiters]) wake()
     }
 
     async function syncLoop(state) {
@@ -353,6 +397,7 @@ export function apply(ctx) {
           state.repos = repos
           state.lastFullAt = Date.now()
           state.inflightFull = false
+          publish(state)
           ensureWatcher(state)
           continue
         }
@@ -372,8 +417,9 @@ export function apply(ctx) {
             state.repos[index] = unavailable(candidate)
           }
         })
+        publish(state)
       }
-      return state.repos
+      return state
     }
 
     function requestSync(state) {
@@ -403,6 +449,9 @@ export function apply(ctx) {
           lastAccess: 0,
           stopped: false,
           inflightFull: false,
+          revision: 0,
+          signature: '',
+          waiters: new Set(),
         }
         states.set(cwd, state)
       }

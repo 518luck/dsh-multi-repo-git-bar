@@ -64,7 +64,7 @@ try {
     let previous
     for (const [label, load] of versions) {
       const result = await measure(label + ' ' + args[0], load, ...args.slice(1))
-      if (previous) assert.deepEqual(result, previous)
+      if (previous) assert.deepEqual(result.repos, previous.repos)
       previous = result
     }
   }
@@ -77,17 +77,19 @@ try {
   await compare('5001 repeat', many, 5)
 
   // 0.7.0 P0: warm polls hit the in-memory snapshot and start no Git.
-  await measure('cached poll', latest, group, 7, 1, false)
+  const cached = await measure('cached poll', latest, group, 7, 1, false)
 
-  // 0.7.0 P0: one edited repository is rescanned after a watcher event.
+  // 0.7.0 P1: editing one repository wakes the pending long poll via the watcher.
   count = peak = 0
-  writeFileSync(join(dirs[0], 'a'), 'watcher\nedit\n')
+  const pending = latest(group, { since: cached.revision, wait: 10000 })
+  await pause(30)
   const started = performance.now()
-  const edited = await waitForSnapshot(latest, group,
-    result => result.repos[0].additions === 2 && result.repos[0].deletions === 2)
-  console.log('watcher edit ms', Math.round(performance.now() - started), 'git', count, 'peak', peak, 'repo', JSON.stringify(edited.repos[0]))
+  writeFileSync(join(dirs[0], 'a'), 'watcher\nedit\n')
+  const edited = await pending
+  console.log('long poll wake ms', Math.round(performance.now() - started), 'git', count, 'peak', peak, 'repo', JSON.stringify(edited.repos[0]))
   assert.equal(edited.repos[0].additions, 2)
   assert.equal(edited.repos[0].deletions, 2)
+  assert(edited.revision > cached.revision)
 } finally {
   for (const [, load] of versions) await load.close?.()
   cleanups.forEach(fn => fn())
