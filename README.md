@@ -1,8 +1,26 @@
-# dsh-multi-repo-git-bar 0.6.0
+# dsh-multi-repo-git-bar
 
-DeepSeek Harness 右侧「环境」面板的只读 Git 仓库列表。保留原有插槽、路由和语言设置，运行时无需安装 npm 依赖。
+DeepSeek Harness 右侧「环境」面板的只读 Git 仓库列表。它列出当前工作区中的 Git 仓库、各自的分支和未提交的 `+added −deleted` 行数。保留原有插槽、路由和语言设置，运行时无需安装 npm 依赖。
 
-## 优化结果
+当前版本 `0.6.0`；`v0.5.0` 标签保留替换前的原版，`v0.6.0` 标签指向本版。
+
+## 安装
+
+在 DSH 的 **插件 → 添加插件** 中选择本目录，或在终端执行：
+
+```sh
+dsh plugin --profile desktop add link:/path/to/dsh-multi-repo-git-bar
+```
+
+也可以直接从 GitHub 安装：
+
+```sh
+dsh plugin --profile desktop add https://github.com/518luck/dsh-multi-repo-git-bar
+```
+
+已通过 `link:` 安装的目录在更新文件后，可在插件页重新启用该插件（或调用 `plugin_manager` 的 `set_plugin` 并保持 `enabled: true`）让 Host 重新导入，无需重启 DSH。不要同时注册两个同名副本。
+
+## 性能
 
 本机 Apple M5，DeepSeek Harness 内置 Node 24.22.3，Apple Git 2.54.0。通过插件注册的 POST 路由调用真实 Git，使用临时仓库和模拟 Session。计时覆盖请求到 JSON 解析，不含桌面渲染。除首次扫描外取中位数。每组先测原版再测优化版，文件系统缓存及后台负载会影响结果。
 
@@ -16,6 +34,8 @@ DeepSeek Harness 右侧「环境」面板的只读 Git 仓库列表。保留原�
 
 这五组的两版响应逐项相同。3 个请求并发时，实测同时存活的 Git 子进程峰值由 144 降至 8。不同工作区分别限流。上述数据只代表合成工作负载，不能推断每个仓库都能同等提速。
 
+2026-12-22 替换完成后用同一脚本在 DSH 内置 Node 24.22.3 上复测：24 个干净仓库 176 → 57 ms，24 个仓库各改一个文件 149 → 114 ms，3 个并发请求 436 → 58 ms，5,001 个新文件首次扫描 506 → 101 ms，重复扫描 407 → 30 ms。Git 进程数与上表一致，3 个并发请求的存活峰值仍为 144 → 8；绝对耗时受系统负载影响。
+
 ## 统计和刷新行为
 
 - 在仓库根目录或子目录打开时展示所在仓库。其他目录只检查直接子目录，跳过隐藏目录、目录符号链接和 node_modules。支持 .git 文件形式的 worktree。
@@ -27,20 +47,40 @@ DeepSeek Harness 右侧「环境」面板的只读 Git 仓库列表。保留原�
 - 面板打开、窗口获得焦点、页面重新可见、切换会话、Agent 结束一轮时刷新。取消 Agent 刚开始运行时的刷新。可见时每 30 秒兜底，关闭后停止轮询并取消浏览器请求。已启动的共享主机扫描会继续完成。
 - 同一工作目录仅合并执行中的请求，不缓存完整快照。每轮仍检查未跟踪文件元数据。每个工作区最多同时扫描 8 个仓库，每个仓库最多并行读取 8 个文件。首次遇到大量大文件仍有磁盘开销。
 
-## 验证和使用
+## 桌面验收
 
-后端回归测试与基准只依赖 Node 和 Git。在此目录执行下列命令。对比命令的参数应指向未改动的原版入口。
+2026-12-22 已在本机 DeepSeek Harness 0.3.0-rc.4 桌面版上完成替换验收：
+
+- 直接更新原链接目录，并以 `plugin_manager` 的 `set_plugin` 对 `include:multi-repo-git-bar` 保持 `enabled: true` 触发重载；未重启 DSH 进程。
+- 一个含 3 个真实仓库的会话里，「环境 → Git 仓库」显示 3 行，分支与行数同两版离线结果一致。
+- 临时仓库中暂存 3 行后再追加 2 行，面板显示 +5（0.5.0 为 +3）；把未跟踪文件设为不可读后显示「不完整」。这两项差异只有在 0.6.0 的 Host 与 Client 都加载后才会出现。删除临时仓库后，下一轮轮询收起该区块。
+- 10 项 Host 回归测试与 1 项面板测试全部通过。
+
+## 开发与测试
+
+后端回归测试与基准只依赖 Node 和 Git：
 
 ```sh
 node --test test/*.test.js
-node benchmark.mjs /Users/duoyun/work/idea/extensions/dsh-extensions/dsh-multi-repo-git-bar/index.js
 ```
 
-面板测试使用 React 和 jsdom 模拟 DSH 插槽、Session 状态和网络请求。只在开发测试时需要这些依赖。
+面板测试使用 React 和 jsdom 模拟 DSH 插槽、Session 状态和网络请求；只在开发测试时需要这些依赖：
 
 ```sh
 pnpm install
 pnpm run test:panel
 ```
 
-本目录是独立候选版。桌面配置仍链接原目录。若要替换，先保留原目录备份，再把本目录的 index.js、client.js 和 package.json 一起更新到原目录，重载插件后在「环境」面板验证。不要同时注册两个同名副本。
+基准脚本以 0.5.0 原版入口作对照，可从 Git 标签取出一份只读对照副本：
+
+```sh
+git worktree add /tmp/git-bar-0.5.0 v0.5.0
+node benchmark.mjs /tmp/git-bar-0.5.0/index.js
+git worktree remove --force /tmp/git-bar-0.5.0
+```
+
+要在与上表相同的 Node 下复测，可改用 DSH 内置 Node：
+
+```sh
+ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" benchmark.mjs /tmp/git-bar-0.5.0/index.js
+```
