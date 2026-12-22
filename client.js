@@ -16,8 +16,14 @@ window.__ModuleLoader__.load({
     // Agent turns arrive through Session status; this only catches edits made outside DSH.
     const FALLBACK_REFRESH_MS = 30000
 
-    const ZH = { title: '工作区 Git 仓库', panelTitle: 'Git 仓库' }
-    const EN = { title: 'Workspace Git repositories', panelTitle: 'Git repositories' }
+    const ZH = {
+      title: '工作区 Git 仓库', panelTitle: 'Git 仓库',
+      failed: '统计失败', partial: '不完整', stale: '刷新失败，显示上次结果',
+    }
+    const EN = {
+      title: 'Workspace Git repositories', panelTitle: 'Git repositories',
+      failed: 'Unavailable', partial: 'Partial', stale: 'Refresh failed. Showing previous results.',
+    }
 
     function textOf(t, key) {
       try {
@@ -59,65 +65,89 @@ window.__ModuleLoader__.load({
           repo.name === other.name &&
           repo.branch === other.branch &&
           repo.additions === other.additions &&
-          repo.deletions === other.deletions
+          repo.deletions === other.deletions &&
+          repo.unavailable === other.unavailable &&
+          repo.partial === other.partial
         )
       })
     }
 
     function useGitRepos(sessionId, running) {
-      const [snapshot, setSnapshot] = React.useState({ sessionId: null, repos: null })
+      const [snapshot, setSnapshot] = React.useState(null)
+      const refresh = React.useRef(null)
+      const previous = React.useRef({ sessionId, running })
 
       React.useEffect(() => {
-        if (!sessionId) return undefined
+        if (!sessionId) return
         let stopped = false
-        let busy = false
+        let controller, timeout
+        let queued = false
 
         async function load() {
-          if (busy || document.visibilityState === 'hidden') return
-          busy = true
+          if (stopped || controller || document.visibilityState === 'hidden') return
+          controller = new AbortController()
+          timeout = setTimeout(() => controller.abort(), FALLBACK_REFRESH_MS)
           try {
             const response = await fetch(ROUTE, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ sessionId }),
               cache: 'no-store',
+              signal: controller.signal,
             })
-            if (!response.ok) return
+            if (!response.ok) throw new Error('Git unavailable')
             const payload = await response.json()
-            if (!stopped && payload?.ok && Array.isArray(payload.repos)) {
-              setSnapshot((current) =>
-                current.sessionId === sessionId && sameRepos(current.repos, payload.repos)
+            if (!payload?.ok || !Array.isArray(payload.repos)) throw new Error('Invalid Git response')
+            if (!stopped) {
+              setSnapshot(current =>
+                current?.sessionId === sessionId && !current.stale && sameRepos(current.repos, payload.repos)
                   ? current
                   : { sessionId, repos: payload.repos },
               )
             }
           } catch {
-            // Keep the last successful snapshot; the next poll retries.
+            if (!stopped) {
+              setSnapshot(current => ({
+                sessionId, stale: true, repos: current?.sessionId === sessionId ? current.repos : [],
+              }))
+            }
           } finally {
-            busy = false
+            clearTimeout(timeout)
+            controller = null
+            if (queued && !stopped) {
+              queued = false
+              void load()
+            }
           }
         }
 
-        void load()
-        // The panel unmounts this component when it closes, which clears the timer.
-        const interval = setInterval(load, FALLBACK_REFRESH_MS)
-        const onFocus = () => void load()
-        const onVisibility = () => {
-          if (document.visibilityState === 'visible') void load()
+        // If a turn finishes during a scan, read again after that scan settles.
+        refresh.current = () => {
+          if (controller) queued = true
+          else void load()
         }
-        window.addEventListener('focus', onFocus)
-        document.addEventListener('visibilitychange', onVisibility)
+        void load()
+        const interval = setInterval(load, FALLBACK_REFRESH_MS)
+        window.addEventListener('focus', load)
+        document.addEventListener('visibilitychange', load)
         return () => {
           stopped = true
+          refresh.current = null
+          clearTimeout(timeout)
+          controller?.abort()
           clearInterval(interval)
-          window.removeEventListener('focus', onFocus)
-          document.removeEventListener('visibilitychange', onVisibility)
+          window.removeEventListener('focus', load)
+          document.removeEventListener('visibilitychange', load)
         }
-        // A running -> idle transition means the Agent has finished a turn.
+      }, [sessionId])
+
+      React.useEffect(() => {
+        const last = previous.current
+        previous.current = { sessionId, running }
+        if (last.sessionId === sessionId && last.running && !running) refresh.current?.()
       }, [sessionId, running])
 
-      // Never show the previous Session's repositories after switching Sessions.
-      return snapshot.sessionId === sessionId ? snapshot.repos : null
+      return snapshot?.sessionId === sessionId ? snapshot : null
     }
 
     const branchPillStyle = {
@@ -137,62 +167,58 @@ window.__ModuleLoader__.load({
     }
 
     function GitPanel({ sessionId, t, useSessionStatus }) {
-      const running = useSessionStatus((statuses) => statuses.get(sessionId)?.running === true)
-      const repos = useGitRepos(sessionId, running)
-      if (repos === null || repos.length === 0) return null
-
+      const running = useSessionStatus(statuses => statuses.get(sessionId)?.running === true)
+      const snapshot = useGitRepos(sessionId, running)
+      if (!snapshot || (!snapshot.stale && !snapshot.repos.length)) return null
       return h(
-        'div',
-        { role: 'list', 'aria-label': textOf(t, 'title') },
-        repos.map((repo) =>
-          h(
-            'div',
-            {
-              key: `${repo.name}:${repo.branch}`,
-              role: 'listitem',
-              'data-session-panel-row': '',
-              title: `${repo.name} · ${repo.branch} · +${repo.additions} −${repo.deletions}`,
-              style: { cursor: 'default' },
-            },
-            h(
-              'div',
-              { 'data-row-part': 'body', style: { gap: 6 } },
-              h(
-                'span',
-                { 'data-row-part': 'icon', style: { color: 'var(--dsw-alias-label-tertiary)' } },
-                h(BranchIcon),
-              ),
-              h(
-                'span',
-                {
-                  'data-row-part': 'content',
-                  style: { display: 'flex', alignItems: 'center', minWidth: 0 },
-                },
-                h(
-                  'span',
-                  { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                  repo.name,
-                ),
-                h('span', { style: branchPillStyle }, repo.branch),
-              ),
-            ),
-            h(
-              'span',
-              {
-                'data-row-part': 'trailing',
-                style: { fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
-              },
-              h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } }, `+${repo.additions}`),
-              h(
-                'span',
-                { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 4 } },
-                `−${repo.deletions}`,
-              ),
-            ),
-          ),
+        React.Fragment,
+        null,
+        snapshot.stale && h('div', { role: 'status' }, textOf(t, snapshot.repos.length ? 'stale' : 'failed')),
+        snapshot.repos.length > 0 && h(
+          'div',
+          { role: 'list', 'aria-label': textOf(t, 'title') },
+          snapshot.repos.map(repo => h(GitRow, {
+            key: repo.name,
+            ...repo,
+            warning: repo.unavailable ? textOf(t, 'failed') : repo.partial ? textOf(t, 'partial') : '',
+          })),
         ),
       )
     }
+
+    const GitRow = React.memo(function GitRow({ name, branch, additions, deletions, unavailable, warning }) {
+      const totals = unavailable ? warning : `+${additions} −${deletions}${warning ? ' · ' + warning : ''}`
+      return h(
+        'div',
+        {
+          role: 'listitem',
+          'data-session-panel-row': '',
+          title: `${name} · ${branch} · ${totals}`,
+          style: { cursor: 'default' },
+        },
+        h(
+          'div',
+          { 'data-row-part': 'body', style: { gap: 6 } },
+          h('span', { 'data-row-part': 'icon', style: { color: 'var(--dsw-alias-label-tertiary)' } }, h(BranchIcon)),
+          h(
+            'span',
+            { 'data-row-part': 'content', style: { display: 'flex', alignItems: 'center', minWidth: 0 } },
+            h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name),
+            !unavailable && h('span', { style: branchPillStyle }, branch),
+          ),
+        ),
+        h(
+          'span',
+          {
+            'data-row-part': 'trailing',
+            style: { fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+          },
+          warning && h('span', { style: { color: 'var(--dsw-alias-label-secondary)', marginRight: 4 } }, warning),
+          !unavailable && h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } }, `+${additions}`),
+          !unavailable && h('span', { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 4 } }, `−${deletions}`),
+        ),
+      )
+    })
 
     return {
       inject: ['slots', 'locale', 'uiSession.sessionStatus'],

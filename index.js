@@ -1,163 +1,179 @@
-/**
- * Host half of dsh-multi-repo-git-bar.
- *
- * One read-only, session-scoped endpoint: return the current branch and the
- * uncommitted line totals of every repository directly under the Session's
- * workspace directory. Nothing is written to any repository.
- */
-import { execFile } from 'node:child_process'
+/** Read-only Git snapshots for the current DSH Session. */
+import { spawn } from 'node:child_process'
 import { createReadStream } from 'node:fs'
-import { promisify } from 'node:util'
-import { readdir, stat, access } from 'node:fs/promises'
+import { access, lstat, readFile, readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-
-const execFileAsync = promisify(execFile)
 
 export const name = 'multi-repo-git-bar'
 export const inject = ['connection', 'sessions', 'workingDirectory']
 
 const ROUTE = '/api/multi-repo-git-bar'
 const GIT_TIMEOUT_MS = 5000
+const MAX_REPOS = 8
+const FILE_WORKERS = 8
+const CACHE_LIMIT = 16384
 
-/** Untracked-file line counts, reused across polls until the file's size or mtime changes. */
-const untrackedCache = new Map()
-
-async function runGit(dir, args) {
-  try {
-    const { stdout } = await execFileAsync('git', ['-C', dir, ...args], {
-      encoding: 'utf8',
-      timeout: GIT_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
-      windowsHide: true,
-    })
-    return stdout
-  } catch {
-    return null
-  }
-}
-
-function emptyStats() {
-  return { additions: 0, deletions: 0 }
-}
-
-function addNumstat(summary, text) {
-  if (!text) return
-  for (const line of text.split('\n')) {
-    if (!line) continue
-    const [added, deleted] = line.split('\t')
-    if (added === '-' || deleted === '-') continue
-    const a = Number(added)
-    const d = Number(deleted)
-    if (Number.isFinite(a)) summary.additions += a
-    if (Number.isFinite(d)) summary.deletions += d
-  }
-}
-
-/** Count newline-delimited lines without loading a large file into memory; null for binary. */
-async function countLines(file) {
-  let lines = 0
-  let lastByte = -1
-  for await (const chunk of createReadStream(file, { highWaterMark: 64 * 1024 })) {
-    if (chunk.includes(0)) return null
-    let at = -1
-    while ((at = chunk.indexOf(10, at + 1)) !== -1) lines += 1
-    lastByte = chunk[chunk.length - 1]
-  }
-  if (lastByte !== -1 && lastByte !== 10) lines += 1
-  return lines
-}
-
-/** Count lines in untracked text files, the same way `git diff --numstat` counts new files. */
-async function countUntracked(repoDir, summary) {
-  const output = await runGit(repoDir, ['ls-files', '--others', '--exclude-standard', '-z'])
-  if (!output) return
-  for (const relative of output.split('\0').filter(Boolean)) {
-    let full
-    try {
-      full = join(repoDir, relative)
-      const info = await stat(full)
-      if (!info.isFile()) continue
-      const cached = untrackedCache.get(full)
-      let lines = cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs ? cached.lines : undefined
-      if (lines === undefined) {
-        lines = await countLines(full)
-        untrackedCache.set(full, { size: info.size, mtimeMs: info.mtimeMs, lines })
-      }
-      if (lines !== null) summary.additions += lines
-    } catch {
-      // A file that vanished or is unreadable between listing and reading is ignored.
-      if (full) untrackedCache.delete(full)
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length)
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await fn(items[index])
     }
   }
-  if (untrackedCache.size > 5000) untrackedCache.clear()
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
 }
 
-async function readBranch(repoDir) {
-  const symbolic = await runGit(repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
-  if (symbolic && symbolic.trim()) return symbolic.trim()
-  const detached = await runGit(repoDir, ['rev-parse', '--short', 'HEAD'])
-  return detached && detached.trim() ? `@${detached.trim()}` : '—'
+// Stream one record at a time. Never accept a partial result on timeout or failure.
+function git(dir, args, separator = '\n', consume) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', ['--no-optional-locks', '-C', dir, ...args], {
+      timeout: GIT_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    let pending = ''
+    child.on('error', reject)
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('error', reject)
+    child.stdout.on('data', chunk => {
+      pending += chunk
+      if (!consume) return
+      const records = pending.split(separator)
+      pending = records.pop()
+      for (const record of records) consume(record)
+    })
+    child.on('close', (code, signal) => {
+      if (code !== 0 || signal || (consume && pending)) {
+        reject(Object.assign(new Error('Git command failed'), { code }))
+      } else {
+        resolve(pending.replace(/\r?\n$/, ''))
+      }
+    })
+  })
 }
 
-async function repoStatus(repoDir, repoName) {
-  const [branch, numstat] = await Promise.all([
-    readBranch(repoDir),
-    runGit(repoDir, ['diff', '--numstat', 'HEAD']),
-  ])
-  const summary = emptyStats()
-  if (numstat !== null) addNumstat(summary, numstat)
-  else {
-    // A repository without an initial commit has no HEAD yet.
-    addNumstat(summary, await runGit(repoDir, ['diff', '--cached', '--numstat']))
+async function countLines(path, size) {
+  if (!size) return 0
+  const chunks = size <= 65536 ? [await readFile(path)] : createReadStream(path)
+  let lines = 0
+  let last
+  for await (const bytes of chunks) {
+    if (bytes.includes(0)) return 0
+    for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lines++
+    last = bytes[bytes.length - 1]
   }
-  await countUntracked(repoDir, summary)
-  return { name: repoName, branch, ...summary }
+  return lines + Number(last !== undefined && last !== 10)
+}
+
+// Keep the hot subset even if a single scan is bigger than the cache.
+function lineCounter() {
+  const cache = new Map()
+  let nextSweep = 0
+  return async path => {
+    const info = await lstat(path)
+    if (!info.isFile()) return 0
+    const { size, mtimeMs, ctimeMs } = info
+    const cached = cache.get(path)
+    if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs) {
+      cached.used = Date.now()
+      return cached.lines
+    }
+    const lines = await countLines(path, size)
+    const now = Date.now()
+    if (cache.size >= CACHE_LIMIT && now >= nextSweep) {
+      for (const [key, entry] of cache) if (now - entry.used > 120000) cache.delete(key)
+      nextSweep = now + 30000
+    }
+    if (cached || cache.size < CACHE_LIMIT) cache.set(path, { size, mtimeMs, ctimeMs, lines, used: now })
+    return lines
+  }
+}
+
+async function repoStatus({ dir, name }, countFile) {
+  let branch, oid, tracked = false
+  const files = []
+  // -z preserves tabs and newlines in paths. --no-renames avoids a second
+  // path record here. The actual diff still honors Git's rename settings.
+  await git(dir, [
+    'status', '--porcelain=v2', '--branch', '--no-ahead-behind', '--no-renames',
+    '--untracked-files=all', '-z',
+  ], '\0', record => {
+    if (record.startsWith('# branch.head ')) branch = record.slice(14)
+    else if (record.startsWith('# branch.oid ')) oid = record.slice(13)
+    else if (record.startsWith('? ')) files.push(record.slice(2))
+    else if (!record.startsWith('# ')) tracked = true
+  })
+  if (!oid || !branch) throw new Error('Missing branch information')
+  if (branch === '(detached)') branch = '@' + await git(dir, ['rev-parse', '--short', oid])
+
+  const result = { name, branch, additions: 0, deletions: 0 }
+  if (tracked) {
+    // Empty stdin gives the repo's empty-tree ID (including SHA-256 repos).
+    // hash-object without -w does not store an object.
+    const base = oid === '(initial)' ? await git(dir, ['hash-object', '-t', 'tree', '--stdin']) : oid
+    await git(dir, ['diff', '--no-ext-diff', '--no-textconv', '--numstat', base, '--'], '\n', line => {
+      const match = /^(\d+)\t(\d+)\t/.exec(line)
+      if (match) {
+        result.additions += Number(match[1])
+        result.deletions += Number(match[2])
+      } else if (!line.startsWith('-\t-\t')) {
+        result.partial = true
+      }
+    })
+  }
+  await mapLimit(files, FILE_WORKERS, async file => {
+    try {
+      const lines = await countFile(join(dir, file))
+      result.additions += lines
+    } catch (error) {
+      if (error.code !== 'ENOENT') result.partial = true
+    }
+  })
+  return result
 }
 
 async function hasGitEntry(dir) {
   try {
     await access(join(dir, '.git'))
     return true
-  } catch {
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
     return false
   }
 }
 
-/** The workspace itself when it is a checkout, otherwise its direct child checkouts. */
 async function discoverRepos(cwd) {
-  const root = await runGit(cwd, ['rev-parse', '--show-toplevel'])
-  if (root && root.trim()) {
-    const resolved = root.trim()
-    return [{ dir: resolved, name: basename(resolved) || resolved }]
+  let root = cwd
+  if (!(await hasGitEntry(cwd))) {
+    try {
+      root = await git(cwd, ['rev-parse', '--show-toplevel'])
+    } catch (error) {
+      if (error.code !== 128) throw error
+      root = null
+    }
   }
+  if (root) return [{ dir: root, name: basename(root) || root }]
 
-  const found = []
-  let entries
-  try {
-    entries = await readdir(cwd, { withFileTypes: true })
-  } catch {
-    return found
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue
-    const child = join(cwd, entry.name)
-    if (await hasGitEntry(child)) found.push({ dir: child, name: entry.name })
-  }
-  found.sort((left, right) => left.name.localeCompare(right.name))
-  return found
+  const entries = await readdir(cwd, { withFileTypes: true })
+  const candidates = entries.filter(entry =>
+    entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules')
+  const found = await mapLimit(candidates, 16, async ({ name }) => {
+    const dir = join(cwd, name)
+    try {
+      return await hasGitEntry(dir) ? { dir, name } : null
+    } catch {
+      return null
+    }
+  })
+  return found.filter(Boolean).sort((a, b) => a.name.localeCompare(b.name))
 }
 
 function jsonResponse(status, payload) {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    },
-  })
+  return Response.json(payload, { status, headers: { 'cache-control': 'no-store' } })
 }
 
-async function snapshot(ctx, request) {
+async function snapshot(ctx, request, scan) {
   if (request.method !== 'POST') return jsonResponse(405, { ok: false, error: 'POST only' })
   let body
   try {
@@ -165,43 +181,50 @@ async function snapshot(ctx, request) {
   } catch {
     return jsonResponse(400, { ok: false, error: 'invalid JSON' })
   }
-  const sessionId = body && typeof body.sessionId === 'string' ? body.sessionId : ''
-  const session = sessionId ? ctx.sessions.get(sessionId) : undefined
+  const id = body?.sessionId
+  const session = typeof id === 'string' && id && ctx.sessions.get(id)
   if (!session) return jsonResponse(200, { ok: true, repos: [] })
 
   let cwd
   try {
     cwd = ctx.workingDirectory.get(session)
   } catch {
-    cwd = undefined
+    // A Session may only have its original working directory.
   }
-  if (!cwd) cwd = session.header && session.header.cwd
+  cwd ||= session.header?.cwd
   if (!cwd) return jsonResponse(200, { ok: true, repos: [] })
-
-  const candidates = await discoverRepos(cwd)
-  const repos = await Promise.all(
-    candidates.map(async (candidate) => {
-      try {
-        return await repoStatus(candidate.dir, candidate.name)
-      } catch {
-        // A broken or disappearing checkout is left out; other repositories still show.
-        return null
-      }
-    }),
-  )
-  return jsonResponse(200, { ok: true, repos: repos.filter(Boolean) })
+  try {
+    return jsonResponse(200, { ok: true, repos: await scan(cwd) })
+  } catch {
+    return jsonResponse(503, { ok: false, error: 'workspace unavailable' })
+  }
 }
 
 export function apply(ctx) {
   ctx.effect(() => {
+    const pending = new Map()
+    const countFile = lineCounter()
+    async function readWorkspace(cwd) {
+      return mapLimit(await discoverRepos(cwd), MAX_REPOS, async candidate => {
+        try {
+          return await repoStatus(candidate, countFile)
+        } catch {
+          return { name: candidate.name, branch: '—', additions: null, deletions: null, unavailable: true }
+        }
+      })
+    }
+    function scan(cwd) {
+      if (!pending.has(cwd)) {
+        pending.set(cwd, readWorkspace(cwd).finally(() => pending.delete(cwd)))
+      }
+      return pending.get(cwd)
+    }
     const dispose = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: (request) => snapshot(ctx, request),
+      fetch: request => snapshot(ctx, request, scan),
     })
-    return () => {
-      void dispose()
-    }
+    return () => { void dispose() }
   }, 'multi-repo-git-bar: snapshot route')
 }

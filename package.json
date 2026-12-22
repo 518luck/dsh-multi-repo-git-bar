@@ -1,6 +1,6 @@
 {
   "name": "dsh-multi-repo-git-bar",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "description": "A compact Git repository section for the current workspace in the Session panel.",
   "type": "module",
@@ -30,5 +30,15 @@
   },
   "engines": {
     "dsh": ">=0.3.0-rc.1"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "bench": "node benchmark.mjs",
+    "test:panel": "node --test test/panel.cjs"
+  },
+  "devDependencies": {
+    "jsdom": "25.0.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
   }
 }

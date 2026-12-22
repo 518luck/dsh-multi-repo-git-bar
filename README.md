@@ -1,29 +1,46 @@
-# dsh-multi-repo-git-bar
+# dsh-multi-repo-git-bar 0.6.0
 
-A read-only DSH Web plugin with one view: a **Git 仓库** section in the
-Session panel (the right-side 环境 panel), listing each repository under the
-current workspace with its branch and `+added −deleted` totals.
+DeepSeek Harness 右侧「环境」面板的只读 Git 仓库列表。保留原有插槽、路由和语言设置，运行时无需安装 npm 依赖。
 
-- Discovers every Git repository directly under the Session's workspace directory.
-  If the workspace itself is a Git checkout, it shows that checkout instead.
-- Shows each repository's checked-out branch and its uncommitted line totals
-  (tracked changes against `HEAD`, including staged changes, plus untracked text files).
-- Clean repositories still show `+0 −0`.
-- Read-only: it runs `git symbolic-ref`, `git rev-parse`, `git diff --numstat`,
-  `git ls-files --others` and reads untracked text files. It never stages, commits,
-  checks out, pushes or changes any repository.
-- Refreshes on panel open, window focus / visibility, Session change, and when the
-  Agent's running state changes (for example when a turn finishes). A 30-second
-  fallback poll runs only while the panel is open and the window is visible, so edits
-  made outside DSH still show up; closing the panel stops it.
-  Identical snapshots do not re-render.
-- Repositories are read in parallel. Untracked files are counted accurately with a
-  streaming line count, no size cap, and cached per file until its size or mtime changes.
+## 优化结果
 
-## Install
+本机 Apple M5，DeepSeek Harness 内置 Node 24.22.3，Apple Git 2.54.0。通过插件注册的 POST 路由调用真实 Git，使用临时仓库和模拟 Session。计时覆盖请求到 JSON 解析，不含桌面渲染。除首次扫描外取中位数。每组先测原版再测优化版，文件系统缓存及后台负载会影响结果。
 
+| 场景 | 轮数 | 0.5.0 | 0.6.0 | 每轮 Git 进程数 |
+| --- | ---: | ---: | ---: | ---: |
+| 24 个干净仓库 | 7 | 125 ms | 58 ms | 73 → 25 |
+| 24 个仓库各改一个文件 | 7 | 124 ms | 103 ms | 73 → 49 |
+| 同一工作区 3 个并发请求，24 个干净仓库 | 5 | 395 ms | 56 ms | 219 → 25 |
+| 单仓库 5,001 个未跟踪小文件，首次扫描 | 1 | 418 ms | 101 ms | 4 → 1 |
+| 同一批文件未变化，重复扫描 | 5 | 380 ms | 27 ms | 4 → 1 |
+
+这五组的两版响应逐项相同。3 个请求并发时，实测同时存活的 Git 子进程峰值由 144 降至 8。不同工作区分别限流。上述数据只代表合成工作负载，不能推断每个仓库都能同等提速。
+
+## 统计和刷新行为
+
+- 在仓库根目录或子目录打开时展示所在仓库。其他目录只检查直接子目录，跳过隐藏目录、目录符号链接和 node_modules。支持 .git 文件形式的 worktree。
+- 用一次 `git --no-optional-locks status --porcelain=v2 --branch -z` 同时取分支、跟踪状态和未跟踪路径。普通干净仓库无需 diff。已跟踪文件有变化时，以此次取得的提交为基准做一次净 diff，避免重复累计暂存和未暂存行数。游离 HEAD 另取短提交号。
+- 首次提交前与空树比较。实测暂存 1 行、再追加 2 行，原来显示 +1，现在显示 +3。
+- 按记录解析 Git 输出。实测 6,000 个长路径文件的路径清单为 4,378,890 字节，原版超出 4 MiB 缓冲区后显示 +0 −0。新版本未跟踪时显示 +6000，提交后把每个文件的 1 行替换为 2 行，显示 +12000 −6000。
+- 未跟踪文件仅统计普通文件，忽略 Git 排除项、符号链接和含 NUL 的二进制文件。末行无换行也计入。小文件直接读取，大文件流式计数。按文件大小、mtime 和 ctime 校验缓存，最多保留 16,384 条，满时定期淘汰近期未使用的条目。
+- 行数只反映文本增删。重命名、二进制修改等也可能显示 +0 −0。单条 Git 命令超时 5 秒或失败时显示「统计失败」，未跟踪文件读取异常标记「不完整」。网络错误会提示旧结果。
+- 面板打开、窗口获得焦点、页面重新可见、切换会话、Agent 结束一轮时刷新。取消 Agent 刚开始运行时的刷新。可见时每 30 秒兜底，关闭后停止轮询并取消浏览器请求。已启动的共享主机扫描会继续完成。
+- 同一工作目录仅合并执行中的请求，不缓存完整快照。每轮仍检查未跟踪文件元数据。每个工作区最多同时扫描 8 个仓库，每个仓库最多并行读取 8 个文件。首次遇到大量大文件仍有磁盘开销。
+
+## 验证和使用
+
+后端回归测试与基准只依赖 Node 和 Git。在此目录执行下列命令。对比命令的参数应指向未改动的原版入口。
+
+```sh
+node --test test/*.test.js
+node benchmark.mjs /Users/duoyun/work/idea/extensions/dsh-extensions/dsh-multi-repo-git-bar/index.js
 ```
-dsh plugin --profile desktop add link:/Users/duoyun/work/idea/extensions/dsh-extensions/dsh-multi-repo-git-bar
+
+面板测试使用 React 和 jsdom 模拟 DSH 插槽、Session 状态和网络请求。只在开发测试时需要这些依赖。
+
+```sh
+pnpm install
+pnpm run test:panel
 ```
 
-Or use DSH **Plugins → Add plugin** with the absolute path to this directory.
+本目录是独立候选版。桌面配置仍链接原目录。若要替换，先保留原目录备份，再把本目录的 index.js、client.js 和 package.json 一起更新到原目录，重载插件后在「环境」面板验证。不要同时注册两个同名副本。
