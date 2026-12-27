@@ -363,7 +363,7 @@ window.__ModuleLoader__.load({
     })
 
     return {
-      inject: ['slots', 'locale', 'uiSession.sessionStatus'],
+      inject: ['slots', 'locale', 'uiSession:sessionStatus'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'multi-repo-git-bar: locale')
         const t = ctx.locale.bind(NS)
