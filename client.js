@@ -1,9 +1,9 @@
 /**
  * Browser half of dsh-multi-repo-git-bar.
  *
- * One read-only "Git 仓库" section in the Session panel (the right-side 环境
- * panel): each repository under the current workspace with its checked-out
- * branch and uncommitted line totals.
+ * One "Git 仓库" section in the Session panel (the right-side 环境 panel):
+ * each repository under the current workspace with its checked-out branch,
+ * ahead/behind relative to its upstream, and uncommitted line totals.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-multi-repo-git-bar',
@@ -26,6 +26,10 @@ window.__ModuleLoader__.load({
       partial: '不完整', partialHint: '部分文件无法读取，行数可能偏少',
       stale: '刷新失败，显示上次结果',
       uncommitted: '未提交',
+      aheadBehind: '本地领先 {ahead}，落后 {behind}（相对 {upstream}）',
+      upToDate: '与 {upstream} 同步',
+      fetchedAt: '更新于 {time}',
+      fetchFailed: '上次 fetch 失败，显示缓存结果',
       rowSummary: '{name}，分支 {branch}，未提交：新增 {additions} 行，删除 {deletions} 行',
       rowSummaryPartial: '{summary}；{hint}',
       rowSummaryFailed: '{name}，统计失败：{hint}',
@@ -37,6 +41,10 @@ window.__ModuleLoader__.load({
       partial: 'Partial', partialHint: 'Some files could not be read; totals may be low',
       stale: 'Refresh failed. Showing previous results.',
       uncommitted: 'Uncommitted',
+      aheadBehind: 'ahead {ahead}, behind {behind} ({upstream})',
+      upToDate: 'up to date with {upstream}',
+      fetchedAt: 'fetched at {time}',
+      fetchFailed: 'last fetch failed; showing cached result',
       rowSummary: '{name}, branch {branch}, uncommitted: {additions} added, {deletions} deleted',
       rowSummaryPartial: '{summary}; {hint}',
       rowSummaryFailed: '{name}, unavailable: {hint}',
@@ -54,6 +62,15 @@ window.__ModuleLoader__.load({
 
     function fillTemplate(template, values) {
       return template.replace(/\{(\w+)\}/g, (match, key) => (key in values ? String(values[key]) : match))
+    }
+
+    function formatFetchTime(ms) {
+      const date = new Date(ms)
+      const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const now = new Date()
+      return date.toDateString() === now.toDateString()
+        ? time
+        : `${date.getMonth() + 1}/${date.getDate()} ${time}`
     }
 
     function BranchIcon({ size = 15 }) {
@@ -88,7 +105,12 @@ window.__ModuleLoader__.load({
           repo.additions === other.additions &&
           repo.deletions === other.deletions &&
           repo.unavailable === other.unavailable &&
-          repo.partial === other.partial
+          repo.partial === other.partial &&
+          repo.upstream === other.upstream &&
+          repo.ahead === other.ahead &&
+          repo.behind === other.behind &&
+          repo.fetchedAt === other.fetchedAt &&
+          repo.fetchFailed === other.fetchFailed
         )
       })
     }
@@ -107,6 +129,21 @@ window.__ModuleLoader__.load({
         additions: repo.additions,
         deletions: repo.deletions,
       })
+      const details = []
+      if (repo.upstream) {
+        if (repo.ahead != null && repo.behind != null) {
+          details.push(repo.ahead === 0 && repo.behind === 0
+            ? fillTemplate(textOf(t, 'upToDate'), { upstream: repo.upstream })
+            : fillTemplate(textOf(t, 'aheadBehind'), {
+              ahead: repo.ahead, behind: repo.behind, upstream: repo.upstream,
+            }))
+        }
+        if (Number.isFinite(repo.fetchedAt)) {
+          details.push(fillTemplate(textOf(t, 'fetchedAt'), { time: formatFetchTime(repo.fetchedAt) }))
+        }
+        if (repo.fetchFailed) details.push(textOf(t, 'fetchFailed'))
+      }
+      if (details.length) ariaLabel += '；' + details.join('；')
       if (repo.partial) {
         ariaLabel = fillTemplate(textOf(t, 'rowSummaryPartial'), {
           summary: ariaLabel,
@@ -114,7 +151,7 @@ window.__ModuleLoader__.load({
         })
       }
       return {
-        titleText: `${repo.name} · ${repo.branch} · ${textOf(t, 'uncommitted')} +${repo.additions} −${repo.deletions}${repo.partial ? ` · ${textOf(t, 'partial')}` : ''}`,
+        titleText: `${repo.name} · ${repo.branch} · ${textOf(t, 'uncommitted')} +${repo.additions} −${repo.deletions}${repo.partial ? ` · ${textOf(t, 'partial')}` : ''}${details.length ? ` · ${details.join(' · ')}` : ''}`,
         ariaLabel,
       }
     }
@@ -278,12 +315,38 @@ window.__ModuleLoader__.load({
       whiteSpace: 'nowrap',
     }
 
-    const repoNameStyle = {
-      flex: '1 1 auto',
+    // Every row shares one seven-column grid. fit-content tracks line the
+    // columns up against the widest cell in the list, while the name and
+    // branch cells clip with an ellipsis when a row is narrower.
+    const repoListStyle = {
+      display: 'grid',
+      gridTemplateColumns: '16px fit-content(140px) fit-content(72px) fit-content(80px) fit-content(56px) fit-content(56px) fit-content(72px)',
+      columnGap: 4,
+      alignItems: 'center',
       minWidth: 0,
+      padding: '0 6px',
+    }
+
+    const repoRowStyle = {
+      display: 'grid',
+      gridTemplateColumns: 'subgrid',
+      gridColumn: '1 / -1',
+      alignItems: 'center',
+      columnGap: 4,
+      rowGap: 0,
+      minWidth: 0,
+      // A subgrid row cannot carry its own horizontal padding without shifting
+      // its shared tracks; the list mirrors the panel's 6px row inset instead.
+      padding: 0,
+    }
+
+    const numericStyle = {
+      fontSize: 12,
+      fontVariantNumeric: 'tabular-nums',
+      whiteSpace: 'nowrap',
       overflow: 'hidden',
       textOverflow: 'ellipsis',
-      whiteSpace: 'nowrap',
+      minWidth: 0,
     }
 
     function GitPanel({ sessionId, t, useSessionStatus }) {
@@ -305,7 +368,7 @@ window.__ModuleLoader__.load({
         ),
         snapshot.repos.length > 0 && h(
           'div',
-          { role: 'list', 'aria-label': textOf(t, 'title') },
+          { role: 'list', 'aria-label': textOf(t, 'title'), style: repoListStyle },
           snapshot.repos.map(repo => h(GitRow, {
             key: repo.name,
             ...repo,
@@ -319,6 +382,7 @@ window.__ModuleLoader__.load({
 
     const GitRow = React.memo(function GitRow({
       name, branch, additions, deletions, unavailable, warning, hint, titleText, ariaLabel,
+      upstream, ahead, behind,
     }) {
       return h(
         'div',
@@ -327,37 +391,52 @@ window.__ModuleLoader__.load({
           'data-session-panel-row': '',
           title: titleText,
           'aria-label': ariaLabel,
-          style: { cursor: 'default' },
+          style: { ...repoRowStyle, cursor: 'default' },
         },
+        h('span', { 'data-row-part': 'icon', style: { color: 'var(--dsw-alias-label-tertiary)' } }, h(BranchIcon)),
+        h('span', { 'data-row-part': 'content', title: name }, name),
+        h('span', { style: { ...branchPillStyle, justifySelf: 'start', maxWidth: '100%' }, title: branch }, branch),
         h(
-          'div',
-          { 'data-row-part': 'body', style: { gap: 6, height: 'auto' } },
-          h('span', { 'data-row-part': 'icon', style: { color: 'var(--dsw-alias-label-tertiary)' } }, h(BranchIcon)),
-          h(
-            'span',
-            {
-              'data-row-part': 'content',
-              style: {
-                display: 'flex', alignItems: 'center', flexWrap: 'wrap',
-                columnGap: 4, rowGap: 1, minWidth: 0,
-              },
-            },
-            h('span', { style: repoNameStyle, title: name }, name),
-            h('span', { style: branchPillStyle, title: branch }, branch),
-          ),
+          'span',
+          {
+            'aria-hidden': true,
+            style: { ...numericStyle, color: 'var(--dsw-alias-label-secondary)' },
+          },
+          !unavailable && upstream && ahead != null && behind != null && ahead > 0 && h('span', {
+            style: { color: 'var(--dsw-alias-label-secondary)' },
+          }, `↑${ahead}`),
+          !unavailable && upstream && ahead != null && behind != null && ahead > 0 && behind > 0 && ' ',
+          !unavailable && upstream && ahead != null && behind != null && behind > 0 && h('span', {
+            style: { color: 'var(--dsw-alias-state-warn-primary)' },
+          }, `↓${behind}`),
+          !unavailable && upstream && ahead === 0 && behind === 0 && h('span', {
+            style: { color: 'var(--dsw-alias-state-success-primary)' },
+          }, '✓'),
         ),
         h(
           'span',
           {
-            'data-row-part': 'trailing',
-            style: { fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+            'aria-hidden': true,
+            style: { ...numericStyle, color: 'var(--dsw-alias-state-success-primary)' },
           },
-          warning && h('span', {
-            style: { color: 'var(--dsw-alias-state-warn-primary)', marginRight: 4 },
-            title: hint,
-          }, warning),
-          !unavailable && h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } }, `+${additions}`),
-          !unavailable && h('span', { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 4 } }, `−${deletions}`),
+          !unavailable ? `+${additions}` : '',
+        ),
+        h(
+          'span',
+          {
+            'aria-hidden': true,
+            style: { ...numericStyle, color: 'var(--dsw-alias-state-error-primary)' },
+          },
+          !unavailable ? `−${deletions}` : '',
+        ),
+        h(
+          'span',
+          {
+            'aria-hidden': true,
+            title: hint || undefined,
+            style: { ...numericStyle, color: 'var(--dsw-alias-state-warn-primary)' },
+          },
+          warning || '',
         ),
       )
     })

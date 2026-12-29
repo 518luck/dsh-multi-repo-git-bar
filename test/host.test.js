@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { ChildProcess } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { git, host, repo, workspace } from './fixture.js'
+import { git, host, repo, tracked, workspace } from './fixture.js'
 import * as plugin from '../index.js'
 
 const clean = { name: 'app', branch: 'main', additions: 0, deletions: 0 }
@@ -254,4 +254,87 @@ test('watches for repository additions and removals', async t => {
   rmSync(app, { recursive: true, force: true })
   const removed = await waitFor(load, root, result => result.repos.length === 2 && result.repos[0].name === 'later')
   assert.deepEqual(removed.repos.map(repo => repo.name), ['later', 'lib'])
+})
+
+test('reports upstream ahead/behind and fetches new remote commits in the background', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  const { dir: app, remote } = tracked(root)
+  writeFileSync(join(app, 'local.txt'), 'local\n')
+  git(app, 'add', 'local.txt')
+  git(app, 'commit', '-qm', 'local')
+
+  git(root, 'clone', '-q', remote, 'peer')
+  const peer = join(root, 'peer')
+  writeFileSync(join(peer, 'peer.txt'), 'peer\n')
+  git(peer, 'add', 'peer.txt')
+  git(peer, 'commit', '-qm', 'peer')
+  git(peer, 'push', '-q')
+
+  // Before any fetch the local tracking ref cannot see the peer's commit.
+  const before = await load(app)
+  assert.equal(before.repos[0].upstream, 'origin/main')
+  assert.equal(before.repos[0].ahead, 1)
+
+  const { repos } = await waitFor(load, app, result =>
+    result.repos[0]?.ahead === 1 &&
+    result.repos[0]?.behind === 1 &&
+    Number.isFinite(result.repos[0]?.fetchedAt))
+  assert.equal(repos[0].upstream, 'origin/main')
+  assert.equal(repos[0].fetchFailed, undefined)
+})
+
+test('a pending long poll wakes when the background fetch refreshes ahead/behind', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  const { dir: app, remote } = tracked(root)
+  git(root, 'clone', '-q', remote, 'peer')
+  const peer = join(root, 'peer')
+  writeFileSync(join(peer, 'peer.txt'), 'peer\n')
+  git(peer, 'add', 'peer.txt')
+  git(peer, 'commit', '-qm', 'peer')
+  git(peer, 'push', '-q')
+
+  const first = await load(app)
+  const pending = load(app, { since: first.revision, wait: 5000 })
+  const result = await pending
+  assert.equal(result.repos[0].behind, 1)
+  assert.equal(result.revision > first.revision, true)
+})
+
+test('a failed fetch keeps the cached comparison and reports the failure', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  const { dir: app, remote } = tracked(root)
+  rmSync(remote, { recursive: true, force: true })
+  const { repos } = await waitFor(load, app, result => result.repos[0]?.fetchFailed === true)
+  assert.equal(repos[0].upstream, 'origin/main')
+  assert.equal(repos[0].ahead, 0)
+  assert.equal(repos[0].behind, 0)
+  assert.equal(repos[0].fetchedAt, undefined)
+})
+
+test('only fetches repositories with an upstream, at most once per interval', async t => {
+  const load = fresh(t)
+  const root = workspace(t)
+  repo(root, 'plain')
+  tracked(root)
+  const original = ChildProcess.prototype.spawn
+  let fetches = 0
+  ChildProcess.prototype.spawn = function (options, ...rest) {
+    if (Array.isArray(options?.args) && options.args.includes('fetch')) fetches++
+    return original.call(this, options, ...rest)
+  }
+  t.after(() => { ChildProcess.prototype.spawn = original })
+
+  await load(root)
+  const { repos } = await waitFor(load, root, result => {
+    const app = result.repos.find(repo => repo.name === 'app')
+    return Number.isFinite(app?.fetchedAt)
+  })
+  assert.equal(fetches, 1)
+  assert.equal(repos.find(repo => repo.name === 'plain').upstream, undefined)
+  await load(root, { force: true })
+  await pause(80)
+  assert.equal(fetches, 1, 'a forced refresh inside the interval reuses the fetched tracking refs')
 })

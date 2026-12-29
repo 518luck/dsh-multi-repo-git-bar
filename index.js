@@ -1,4 +1,4 @@
-/** Read-only Git snapshots for the current DSH Session. */
+/** Git snapshots for the current DSH Session. Scans are read-only; fetch only updates remote-tracking refs. */
 import { spawn } from 'node:child_process'
 import { createReadStream, watch as watchFs } from 'node:fs'
 import { access, lstat, readFile, readdir } from 'node:fs/promises'
@@ -9,6 +9,8 @@ export const inject = ['connection', 'sessions', 'workingDirectory']
 
 const ROUTE = '/api/multi-repo-git-bar'
 const GIT_TIMEOUT_MS = 5000
+const FETCH_TIMEOUT_MS = 15_000
+const FETCH_INTERVAL_MS = 180_000
 const MAX_REPOS = 8
 const FILE_WORKERS = 8
 const CACHE_LIMIT = 16384
@@ -30,10 +32,11 @@ async function mapLimit(items, limit, fn) {
 }
 
 // Stream one record at a time. Never accept a partial result on timeout or failure.
-function git(dir, args, separator = '\n', consume) {
+function git(dir, args, separator = '\n', consume, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn('git', ['--no-optional-locks', '-C', dir, ...args], {
-      timeout: GIT_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: options.timeout ?? GIT_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      env: options.env,
     })
     let pending = ''
     child.on('error', reject)
@@ -94,16 +97,24 @@ function lineCounter() {
 }
 
 async function repoStatus({ dir, name }, countFile) {
-  let branch, oid, tracked = false
+  let branch, oid, upstream, ahead = null, behind = null, tracked = false
   const files = []
   // -z preserves tabs and newlines in paths. --no-renames avoids a second
   // path record here. The actual diff still honors Git's rename settings.
   await git(dir, [
-    'status', '--porcelain=v2', '--branch', '--no-ahead-behind', '--no-renames',
+    'status', '--porcelain=v2', '--branch', '--no-renames',
     '--untracked-files=all', '-z',
   ], '\0', record => {
     if (record.startsWith('# branch.head ')) branch = record.slice(14)
     else if (record.startsWith('# branch.oid ')) oid = record.slice(13)
+    else if (record.startsWith('# branch.upstream ')) upstream = record.slice(18)
+    else if (record.startsWith('# branch.ab ')) {
+      const match = /^\+(\d+) -(\d+)$/.exec(record.slice(12))
+      if (match) {
+        ahead = Number(match[1])
+        behind = Number(match[2])
+      }
+    }
     else if (record.startsWith('? ')) files.push(record.slice(2))
     else if (!record.startsWith('# ')) tracked = true
   })
@@ -111,6 +122,7 @@ async function repoStatus({ dir, name }, countFile) {
   if (branch === '(detached)') branch = '@' + await git(dir, ['rev-parse', '--short', oid])
 
   const result = { name, branch, additions: 0, deletions: 0 }
+  if (upstream) Object.assign(result, { upstream, ahead, behind })
   if (tracked) {
     // Empty stdin gives the repo's empty-tree ID (including SHA-256 repos).
     // hash-object without -w does not store an object.
@@ -237,19 +249,88 @@ export function apply(ctx) {
   ctx.effect(() => {
     const states = new Map()
     const countFile = lineCounter()
+    const fetchAttempts = new Map()
+    const fetchResults = new Map()
+    const inflightFetches = new Map()
 
     function unavailable(candidate) {
       return { name: candidate.name, branch: '—', additions: null, deletions: null, unavailable: true }
     }
 
+    function withFetchInfo(candidate, repo) {
+      if (!repo.upstream) return repo
+      const fetched = fetchResults.get(candidate.dir)
+      if (fetched?.at != null) repo.fetchedAt = fetched.at
+      if (fetched?.failed) repo.fetchFailed = true
+      return repo
+    }
+
+    async function scanRepo(candidate) {
+      try {
+        return withFetchInfo(candidate, await repoStatus(candidate, countFile))
+      } catch {
+        return unavailable(candidate)
+      }
+    }
+
     async function scanRepos(discovery) {
-      return mapLimit(discovery.repos, MAX_REPOS, async candidate => {
-        try {
-          return await repoStatus(candidate, countFile)
-        } catch {
-          return unavailable(candidate)
+      return mapLimit(discovery.repos, MAX_REPOS, scanRepo)
+    }
+
+    function startFetch(candidate) {
+      let pending = inflightFetches.get(candidate.dir)
+      if (!pending) {
+        pending = git(candidate.dir, ['fetch', '--no-tags', '--quiet'], '\n', undefined, {
+          timeout: FETCH_TIMEOUT_MS,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        })
+        inflightFetches.set(candidate.dir, pending)
+        const clear = () => {
+          if (inflightFetches.get(candidate.dir) === pending) inflightFetches.delete(candidate.dir)
         }
+        pending.then(clear, clear)
+      }
+      return pending
+    }
+
+    function finishFetch(candidate, failed) {
+      const previous = fetchResults.get(candidate.dir)
+      fetchResults.set(candidate.dir, {
+        at: failed ? previous?.at ?? null : Date.now(),
+        failed,
       })
+      // A shared checkout can be listed by more than one workspace state.
+      for (const state of [...states.values()]) {
+        if (state.stopped) continue
+        let dirty = false
+        for (const [name, other] of state.meta) {
+          if (other.dir === candidate.dir) {
+            state.dirty.add(name)
+            dirty = true
+          }
+        }
+        if (dirty) void requestSync(state).catch(() => {})
+      }
+    }
+
+    // Fetch is attempted at most once per interval across all workspaces and
+    // never blocks a snapshot: the panel first shows cached tracking refs, then
+    // publish() wakes its long poll when the refreshed numbers are ready.
+    function kickFetch(state) {
+      if (state.stopped || !state.repos) return
+      const now = Date.now()
+      for (const repo of state.repos) {
+        if (!repo.upstream || repo.unavailable) continue
+        const candidate = state.meta.get(repo.name)
+        if (!candidate || inflightFetches.has(candidate.dir)) continue
+        const last = fetchAttempts.get(candidate.dir) ?? 0
+        if (now - last < FETCH_INTERVAL_MS) continue
+        fetchAttempts.set(candidate.dir, now)
+        startFetch(candidate).then(
+          () => finishFetch(candidate, false),
+          () => finishFetch(candidate, true),
+        ).catch(() => {})
+      }
     }
 
     function closeWatcher(state) {
@@ -412,7 +493,7 @@ export function apply(ctx) {
             return
           }
           try {
-            state.repos[index] = await repoStatus(candidate, countFile)
+            state.repos[index] = await scanRepo(candidate)
           } catch {
             state.repos[index] = unavailable(candidate)
           }
@@ -462,7 +543,10 @@ export function apply(ctx) {
       if (!covered && (force || state.repos === null || !state.watcher || Date.now() - state.lastFullAt >= AUDIT_INTERVAL_MS)) {
         state.force = true
       }
-      return requestSync(state)
+      return requestSync(state).then(result => {
+        kickFetch(state)
+        return result
+      })
     }
 
     const dispose = ctx.connection.fetch.register({

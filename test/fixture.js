@@ -28,6 +28,18 @@ export function repo(root, name, initial = true) {
   return dir
 }
 
+// A repository with `origin/main` as its upstream. The bare remote lives under
+// the same temporary workspace root.
+export function tracked(root, name = 'app') {
+  const remote = join(root, 'origin.git')
+  mkdirSync(remote)
+  git(remote, 'init', '-q', '--bare', '-b', 'main')
+  const dir = repo(root, name)
+  git(dir, 'remote', 'add', 'origin', remote)
+  git(dir, 'push', '-q', '-u', 'origin', 'main')
+  return { dir, remote }
+}
+
 export function host(plugin) {
   let route
   const disposers = []

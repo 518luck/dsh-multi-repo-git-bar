@@ -63,6 +63,13 @@ test('panel long-polls, backs off, preempts, marks stale and stops on unmount', 
   const firstRow = container.querySelector('[role="listitem"]')
   assert.equal(firstRow.getAttribute('title'), 'app · main · 未提交 +3 −1')
   assert.equal(firstRow.getAttribute('aria-label'), 'app，分支 main，未提交：新增 3 行，删除 1 行')
+  assert.equal(container.querySelector('[role="list"]').style.display, 'grid')
+  assert.equal(firstRow.style.display, 'grid')
+  assert.equal(firstRow.style.gridTemplateColumns, 'subgrid')
+  const firstCells = [...firstRow.children]
+  assert.equal(firstCells[1].getAttribute('data-row-part'), 'content')
+  assert.equal(firstCells[1].textContent, 'app')
+  assert.equal(firstCells[2].textContent, 'main')
   assert.equal(requests.length, 3)
   assert.equal(last().since, 1)
   assert.equal(last().wait, 30000)
@@ -98,7 +105,7 @@ test('panel long-polls, backs off, preempts, marks stale and stops on unmount', 
   const secondPartial = { ...second, partial: true }
   await act(async () => requests[8].answer([secondPartial], 2))
   assert.doesNotMatch(container.textContent, /刷新失败/)
-  assert.match(container.textContent, /appmain不完整\+4−1/)
+  assert.match(container.textContent, /appmain\+4−1不完整/)
   const partialRow = container.querySelector('[role="listitem"]')
   assert.match(partialRow.getAttribute('title'), /未提交 \+4 −1 · 不完整/)
   assert.match(partialRow.getAttribute('aria-label'), /部分文件无法读取，行数可能偏少/)
@@ -134,8 +141,29 @@ test('panel long-polls, backs off, preempts, marks stale and stops on unmount', 
   assert.equal(last().since, 1)
   assert.equal(last().wait, 30000)
 
+  // Ahead/behind badges and fetch metadata from the tracking refs.
+  await act(async () => requests[12].answer([{
+    name: 'app', branch: 'main', additions: 1, deletions: 0,
+    upstream: 'origin/main', ahead: 2, behind: 1, fetchedAt: Date.now(),
+  }], 2))
+  assert.match(container.textContent, /appmain↑2 ↓1\+1−0/)
+  const trackingRow = container.querySelector('[role="listitem"]')
+  assert.match(trackingRow.getAttribute('title'), /本地领先 2，落后 1（相对 origin\/main） · 更新于/)
+  assert.match(trackingRow.getAttribute('aria-label'), /本地领先 2，落后 1（相对 origin\/main）；更新于/)
+
+  // A synced branch hides the arrows but keeps the fetch metadata and failure note.
+  await act(async () => requests[13].answer([{
+    name: 'app', branch: 'main', additions: 1, deletions: 0,
+    upstream: 'origin/main', ahead: 0, behind: 0, fetchedAt: Date.now(), fetchFailed: true,
+  }], 3))
+  assert.doesNotMatch(container.textContent, /[↑↓]/)
+  const syncedRow = container.querySelector('[role="listitem"]')
+  assert.match(container.textContent, /appmain✓\+1−0/)
+  assert.match(syncedRow.getAttribute('title'), /与 origin\/main 同步 · 更新于 .+ · 上次 fetch 失败，显示缓存结果/)
+  assert.match(syncedRow.getAttribute('aria-label'), /与 origin\/main 同步；更新于 .+；上次 fetch 失败，显示缓存结果/)
+
   await act(async () => root.render(null))
-  assert.equal(requests[12].signal.aborted, true)
+  assert.equal(requests[14].signal.aborted, true)
   window.dispatchEvent(new window.Event('focus'))
-  assert.equal(requests.length, 13)
+  assert.equal(requests.length, 15)
 })
