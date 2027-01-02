@@ -6,6 +6,12 @@ DeepSeek Harness 右侧「环境」面板的 Git 仓库列表。它列出当前�
 
 ## 安装
 
+从 npm 安装：
+
+```sh
+dsh plugin --profile desktop add dsh-multi-repo-git-bar
+```
+
 在 DSH 的 **插件 → 添加插件** 中选择本目录，或在终端执行：
 
 ```sh
@@ -132,3 +138,7 @@ git worktree remove --force /tmp/git-bar-0.5.0
 ```sh
 ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" benchmark.mjs /tmp/git-bar-0.5.0/index.js
 ```
+
+## 许可证
+
+[MIT](LICENSE)
